@@ -7,6 +7,7 @@
 
     Unattended with flags:
         & ([scriptblock]::Create((irm https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1))) -Action install -ConfigPath "C:\path\to\config.json"
+        & ([scriptblock]::Create((irm https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1))) -Action install -PreRelease -ConfigPath "C:\path\to\config.json"
 #>
 
 param(
@@ -16,6 +17,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$ConfigPath = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$PreRelease,
 
     [Parameter(Mandatory = $false)]
     [string]$InstallDir = "$env:ProgramFiles\sing-box",
@@ -40,13 +44,16 @@ if (-not $isAdmin) {
         $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
         if ($Action)     { $argList += " -Action `"$Action`"" }
         if ($ConfigPath) { $argList += " -ConfigPath `"$ConfigPath`"" }
+        if ($PreRelease) { $argList += " -PreRelease" }
         Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     } else {
         $escapedUrl = $ScriptUrl.Replace("'", "''")
-        $cmd = if ($Action) {
-            $escapedAction = $Action.Replace("'", "''")
-            $escapedCfg    = $ConfigPath.Replace("'", "''")
-            "& ([scriptblock]::Create((irm '$escapedUrl'))) -Action '$escapedAction' -ConfigPath '$escapedCfg'"
+        $cmd = if ($Action -or $PreRelease) {
+            $parts = @("& ([scriptblock]::Create((irm '$escapedUrl')))")
+            if ($Action)     { $parts += "-Action '$($Action.Replace("'", "''"))'" }
+            if ($ConfigPath) { $parts += "-ConfigPath '$($ConfigPath.Replace("'", "''"))'" }
+            if ($PreRelease) { $parts += "-PreRelease" }
+            $parts -join " "
         } else {
             "irm '$escapedUrl' | iex"
         }
@@ -64,6 +71,7 @@ $NssmExe      = Join-Path $InstallDir "nssm.exe"
 $TargetConfig = Join-Path $InstallDir "config.json"
 $BackupConfig = Join-Path $InstallDir "config.json.bak"
 $LocalScript  = Join-Path $InstallDir "install.ps1"
+$ChannelFile  = Join-Path $InstallDir "channel.txt"
 $TaskName     = "sing-box-auto-update"
 
 function Write-Info([string]$msg) { Write-Host "[INFO]  $msg" -ForegroundColor Cyan }
@@ -87,6 +95,25 @@ function Get-InstalledSingBoxVersion {
         }
     } catch {}
     return $null
+}
+
+function Get-ReleaseChannel {
+    if ($PreRelease) { return "prerelease" }
+    if (Test-Path $ChannelFile) {
+        $saved = (Get-Content $ChannelFile -Raw -ErrorAction SilentlyContinue).Trim().ToLower()
+        if ($saved -in @("stable", "prerelease")) { return $saved }
+    }
+    $ver = Get-InstalledSingBoxVersion
+    if ($ver -and ($ver -match "-(alpha|beta|rc)")) { return "prerelease" }
+    return "stable"
+}
+
+function Set-ReleaseChannel([string]$Channel) {
+    if ($Channel -notin @("stable", "prerelease")) {
+        throw "Invalid channel '$Channel'. Must be 'stable' or 'prerelease'."
+    }
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    Set-Content -Path $ChannelFile -Value $Channel -Encoding ASCII -NoNewline
 }
 
 function Save-SelfForCli {
@@ -139,17 +166,34 @@ if "%~1"=="" (
     }
 }
 
+function Get-SingBoxRelease([string]$Channel) {
+    $headers = @{ "User-Agent" = "sing-box-installer" }
+    if ($Channel -eq "prerelease") {
+        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20" -Headers $headers
+        $target = $releases | Where-Object { -not $_.draft } | Select-Object -First 1
+        if (-not $target) { throw "No non-draft releases found in SagerNet/sing-box." }
+        return $target
+    } else {
+        return Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers $headers
+    }
+}
+
 function Install-SingBoxBinary {
-    param([switch]$SkipIfLatest)
+    param(
+        [switch]$SkipIfLatest,
+        [string]$Channel = (Get-ReleaseChannel)
+    )
 
     $arch = Get-CpuArch
-    Write-Info "Checking latest sing-box release metadata ($arch)..."
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers @{ "User-Agent" = "sing-box-installer" }
+    $label = if ($Channel -eq "prerelease") { "pre-release/latest" } else { "stable" }
+    Write-Info "Checking latest sing-box $label release metadata ($arch)..."
+
+    $release = Get-SingBoxRelease -Channel $Channel
     $latestVer = $release.tag_name.TrimStart("v")
     $currentVer = Get-InstalledSingBoxVersion
 
     if ($SkipIfLatest -and $currentVer -and ($currentVer -eq $latestVer)) {
-        Write-Ok "sing-box is already at the latest version (v$currentVer)."
+        Write-Ok "sing-box is already at the latest $label version (v$currentVer)."
         return $false
     }
 
@@ -158,7 +202,8 @@ function Install-SingBoxBinary {
 
     New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
     $zipFile = Join-Path $TempDir $asset.name
-    Write-Info "Downloading $($asset.name) ($($release.tag_name))..."
+    $tagType = if ($release.prerelease) { "pre-release" } else { "stable" }
+    Write-Info "Downloading $($asset.name) ($($release.tag_name) - $tagType)..."
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipFile -UseBasicParsing
 
     Expand-Archive -Path $zipFile -DestinationPath $TempDir -Force
@@ -166,7 +211,8 @@ function Install-SingBoxBinary {
     if (-not $extractedExe) { throw "sing-box.exe not found inside archive." }
 
     Copy-Item -Path $extractedExe.FullName -Destination $ExePath -Force
-    Write-Ok "Installed sing-box $($release.tag_name) to $ExePath"
+    Set-ReleaseChannel $Channel
+    Write-Ok "Installed sing-box $($release.tag_name) ($tagType) to $ExePath"
     return $true
 }
 
@@ -289,6 +335,20 @@ function Start-And-VerifyService {
     Write-Ok "Service '$ServiceName' is verified Running. Type 'sing-box' anytime to manage."
 }
 
+function Resolve-ChannelInteractive {
+    if ($PreRelease) { return "prerelease" }
+    $current = Get-ReleaseChannel
+    Write-Host ""
+    Write-Host "Select sing-box release channel:" -ForegroundColor Cyan
+    Write-Host "  [1] Stable Release (Recommended)"
+    Write-Host "  [2] Pre-Release / Alpha / Beta (Latest bleeding-edge)"
+    $defaultNum = if ($current -eq "prerelease") { "2" } else { "1" }
+    $sel = Read-Host "Choose channel [Press Enter for: $defaultNum]"
+    if ([string]::IsNullOrWhiteSpace($sel)) { $sel = $defaultNum }
+    if ($sel -eq "2") { return "prerelease" }
+    return "stable"
+}
+
 function Resolve-ConfigInteractive([string]$ProvidedPath) {
     if ($ProvidedPath) { return $ProvidedPath }
 
@@ -324,16 +384,31 @@ function Toggle-AutoUpdateTask {
         $principal   = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
         $settings    = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
         Register-ScheduledTask -TaskName $TaskName -Action $taskAction -Trigger $taskTrigger -Principal $principal -Settings $settings | Out-Null
-        Write-Ok "Enabled weekly auto-update task (Sundays at 4:00 AM)."
+        Write-Ok "Enabled weekly auto-update task (Sundays at 4:00 AM, follows active release channel)."
     }
 }
 
-function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig) {
+function Switch-ChannelAndUpdate {
+    if (-not (Test-Path $NssmExe)) { throw "sing-box is not installed in $InstallDir. Run Install first." }
+    $current = Get-ReleaseChannel
+    $next = if ($current -eq "prerelease") { "stable" } else { "prerelease" }
+    Write-Info "Switching release channel from '$current' to '$next'..."
+    Set-ReleaseChannel $next
+    $updated = Install-SingBoxBinary -SkipIfLatest -Channel $next
+    if ($updated) {
+        Write-Info "Stopping '$ServiceName' to apply $next core..."
+        & $NssmExe stop $ServiceName 2>$null | Out-Null
+        if (Test-Path $TargetConfig) { Test-SingBoxConfigFile $TargetConfig }
+        Start-And-VerifyService
+    }
+}
+
+function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string]$SelectedChannel = (Get-ReleaseChannel)) {
     switch ($SelectedAction) {
         "install" {
             New-Item -ItemType Directory -Path $InstallDir, $LogDir -Force | Out-Null
 
-            Install-SingBoxBinary | Out-Null
+            Install-SingBoxBinary -Channel $SelectedChannel | Out-Null
             Install-NssmBinary
 
             if ($SelectedConfig) {
@@ -354,7 +429,8 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig) {
         "update" {
             if (-not (Test-Path $NssmExe)) { throw "sing-box is not installed in $InstallDir." }
             Save-SelfForCli -ForceRemoteRefresh
-            $updated = Install-SingBoxBinary -SkipIfLatest
+            $channel = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
+            $updated = Install-SingBoxBinary -SkipIfLatest -Channel $channel
             if ($updated) {
                 Write-Info "Stopping '$ServiceName' to apply binary update..."
                 & $NssmExe stop $ServiceName 2>$null | Out-Null
@@ -424,9 +500,10 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig) {
             } else {
                 $ver = Get-InstalledSingBoxVersion
                 $verLabel = if ($ver) { "v$ver" } else { "unknown" }
+                $chan = Get-ReleaseChannel
                 $autoUpd = if ($task) { "Enabled (Sundays 04:00)" } else { "Disabled" }
                 Write-Host "  Service     : $($svc.Name) [$($svc.Status)]" -ForegroundColor Green
-                Write-Host "  Core        : $verLabel"
+                Write-Host "  Core        : $verLabel ($chan)"
                 Write-Host "  Auto-Update : $autoUpd"
                 Write-Host "  Config      : $TargetConfig"
                 Write-Host "  Logs        : $LogFile"
@@ -462,51 +539,56 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig) {
 
 try {
     if ($Action) {
-        Invoke-Action -SelectedAction $Action -SelectedConfig $ConfigPath
+        $chan = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
+        Invoke-Action -SelectedAction $Action -SelectedConfig $ConfigPath -SelectedChannel $chan
     } else {
         while ($true) {
             Clear-Host
             $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
             $statusLabel = if ($svc) { "$($svc.Status)" } else { "Not Installed" }
             $ver = Get-InstalledSingBoxVersion
-            $verSuffix = if ($ver) { " | Core: v$ver" } else { "" }
+            $chan = Get-ReleaseChannel
+            $verSuffix = if ($ver) { " | Core: v$ver ($chan)" } else { " | Channel: $chan" }
             $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
             $autoLabel = if ($task) { "ON" } else { "OFF" }
 
-            Write-Host "==================================================" -ForegroundColor Cyan
-            Write-Host "   sing-box Windows Service Manager (NSSM)        " -ForegroundColor Cyan
+            Write-Host "==========================================================" -ForegroundColor Cyan
+            Write-Host "   sing-box Windows Service Manager (NSSM)                " -ForegroundColor Cyan
             Write-Host "   Status: $statusLabel$verSuffix" -ForegroundColor White
-            Write-Host "==================================================" -ForegroundColor Cyan
+            Write-Host "==========================================================" -ForegroundColor Cyan
             Write-Host "  [1] Install / Reconfigure Service"
-            Write-Host "  [2] Update sing-box Core & Manager Script"
-            Write-Host "  [3] Validate Config & Restart Service"
-            Write-Host "  [4] Start / Stop Service"
-            Write-Host "  [5] Edit config.json (with Auto-Validation)"
-            Write-Host "  [6] Show Service Status & Details"
-            Write-Host "  [7] View Logs (Recent / Live Tail)"
-            Write-Host "  [8] Toggle Weekly Auto-Update [Currently: $autoLabel]"
-            Write-Host "  [9] Uninstall Service & Clean Up"
+            Write-Host "  [2] Update sing-box Core ($chan) & Manager Script"
+            Write-Host "  [3] Switch Release Channel [Stable <-> Pre-Release]"
+            Write-Host "  [4] Validate Config & Restart Service"
+            Write-Host "  [5] Start / Stop Service"
+            Write-Host "  [6] Edit config.json (with Auto-Validation)"
+            Write-Host "  [7] Show Service Status & Details"
+            Write-Host "  [8] View Logs (Recent / Live Tail)"
+            Write-Host "  [9] Toggle Weekly Auto-Update [Currently: $autoLabel]"
+            Write-Host " [10] Uninstall Service & Clean Up"
             Write-Host "  [0] Exit"
-            Write-Host "==================================================" -ForegroundColor Cyan
+            Write-Host "==========================================================" -ForegroundColor Cyan
 
             $choice = Read-Host "Select an option"
             try {
                 switch ($choice) {
                     "1" {
+                        $selectedChan = Resolve-ChannelInteractive
                         $cfg = Resolve-ConfigInteractive -ProvidedPath $ConfigPath
-                        Invoke-Action -SelectedAction "install" -SelectedConfig $cfg
+                        Invoke-Action -SelectedAction "install" -SelectedConfig $cfg -SelectedChannel $selectedChan
                     }
                     "2" { Invoke-Action -SelectedAction "update" -SelectedConfig "" }
-                    "3" { Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
-                    "4" {
+                    "3" { Switch-ChannelAndUpdate }
+                    "4" { Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
+                    "5" {
                         $currentSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
                         if (-not $currentSvc) { Write-Warn "Service is not installed." }
                         elseif ($currentSvc.Status -eq "Running") { Invoke-Action -SelectedAction "stop" -SelectedConfig "" }
                         else { Invoke-Action -SelectedAction "start" -SelectedConfig "" }
                     }
-                    "5" { Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
-                    "6" { Invoke-Action -SelectedAction "status" -SelectedConfig "" }
-                    "7" {
+                    "6" { Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
+                    "7" { Invoke-Action -SelectedAction "status" -SelectedConfig "" }
+                    "8" {
                         if (-not (Test-Path $LogFile)) {
                             Write-Warn "No log file found at $LogFile"
                         } else {
@@ -515,8 +597,8 @@ try {
                             else { Get-Content $LogFile -Tail 30 }
                         }
                     }
-                    "8" { Toggle-AutoUpdateTask }
-                    "9" {
+                    "9" { Toggle-AutoUpdateTask }
+                    "10" {
                         $confirm = Read-Host "Type YES to completely remove sing-box"
                         if ($confirm -eq "YES") { Invoke-Action -SelectedAction "uninstall" -SelectedConfig "" }
                     }
