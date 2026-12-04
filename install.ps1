@@ -254,9 +254,16 @@ function Test-SingBoxConfigFile([string]$PathToCheck) {
         throw "Config file not found at $PathToCheck."
     }
     Write-Info "Validating $PathToCheck..."
-    $output = & $ExePath check -c $PathToCheck 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Configuration validation failed:`n$output"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $ExePath check -c $PathToCheck 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0) {
+        throw "Configuration validation failed:`n$($output -join "`n")"
     }
     Write-Ok "Configuration syntax and schema check passed."
 }
@@ -319,8 +326,37 @@ function Register-NssmService {
     Write-Ok "Service '$ServiceName' registered."
 }
 
+function Stop-ServiceCleanly {
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.Status -eq "Stopped") { return }
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $NssmExe stop $ServiceName 2>&1 | Out-Null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    # Wait up to 10s for TUN interface & sockets to release cleanly
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        if (-not $svc -or $svc.Status -eq "Stopped") { break }
+        Start-Sleep -Milliseconds 300
+    }
+    Start-Sleep -Milliseconds 300
+}
+
 function Start-And-VerifyService {
-    & $NssmExe start $ServiceName 2>$null | Out-Null
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $NssmExe start $ServiceName 2>&1 | Out-Null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
     Start-Sleep -Milliseconds 1500
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if (-not $svc -or $svc.Status -ne "Running") {
@@ -397,7 +433,7 @@ function Switch-ChannelAndUpdate {
     $updated = Install-SingBoxBinary -SkipIfLatest -Channel $next
     if ($updated) {
         Write-Info "Stopping '$ServiceName' to apply $next core..."
-        & $NssmExe stop $ServiceName 2>$null | Out-Null
+        Stop-ServiceCleanly
         if (Test-Path $TargetConfig) { Test-SingBoxConfigFile $TargetConfig }
         Start-And-VerifyService
     }
@@ -433,7 +469,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             $updated = Install-SingBoxBinary -SkipIfLatest -Channel $channel
             if ($updated) {
                 Write-Info "Stopping '$ServiceName' to apply binary update..."
-                & $NssmExe stop $ServiceName 2>$null | Out-Null
+                Stop-ServiceCleanly
                 if (Test-Path $TargetConfig) { Test-SingBoxConfigFile $TargetConfig }
                 Start-And-VerifyService
             }
@@ -442,7 +478,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
         "restart" {
             Test-SingBoxConfigFile $TargetConfig
             Write-Info "Restarting '$ServiceName'..."
-            & $NssmExe stop $ServiceName 2>$null | Out-Null
+            Stop-ServiceCleanly
             Start-And-VerifyService
         }
 
@@ -454,7 +490,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 
         "stop" {
             Write-Info "Stopping '$ServiceName'..."
-            & $NssmExe stop $ServiceName 2>$null | Out-Null
+            Stop-ServiceCleanly
             Write-Ok "Service '$ServiceName' stopped."
         }
 
@@ -469,7 +505,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 Test-SingBoxConfigFile $TargetConfig
                 $ans = Read-Host "Config is valid. Restart '$ServiceName' now? [Y/n]"
                 if ($ans -notmatch "^[Nn]$") {
-                    & $NssmExe stop $ServiceName 2>$null | Out-Null
+                    Stop-ServiceCleanly
                     Start-And-VerifyService
                 }
             } catch {
