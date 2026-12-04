@@ -125,7 +125,8 @@ function Save-SelfForCli {
         if ((-not $ForceRemoteRefresh) -and $PSCommandPath -and (Test-Path $PSCommandPath) -and ($PSCommandPath -ne $LocalScript)) {
             Copy-Item -Path $PSCommandPath -Destination $stagedScript -Force
         } else {
-            Invoke-WebRequest -Uri $ScriptUrl -OutFile $stagedScript -UseBasicParsing
+            $fetchUrl = if ($ScriptUrl -match "\?") { "$ScriptUrl&t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" } else { "$ScriptUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" }
+            Invoke-WebRequest -Uri $fetchUrl -OutFile $stagedScript -UseBasicParsing
         }
 
         if ((Test-Path $stagedScript) -and ((Get-Item $stagedScript).Length -gt 1024)) {
@@ -297,8 +298,14 @@ function Stage-And-InstallConfig([string]$SourceConfig) {
 function Register-NssmService {
     $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($existing) {
-        & $NssmExe stop $ServiceName 2>$null | Out-Null
-        & $NssmExe remove $ServiceName confirm 2>$null | Out-Null
+        Stop-ServiceCleanly
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $NssmExe remove $ServiceName confirm 2>&1 | Out-Null
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
 
     Write-Info "Registering Windows service '$ServiceName' via NSSM..."
@@ -316,7 +323,11 @@ function Register-NssmService {
     & $NssmExe set $ServiceName AppRotateOnline 1 | Out-Null
     & $NssmExe set $ServiceName AppRotateBytes 10485760 | Out-Null
 
-    # Crash recovery
+    # Fast shutdown & crash recovery (prevents StopPending hangs on TUN teardown)
+    & $NssmExe set $ServiceName AppStopMethodConsole 1500 | Out-Null
+    & $NssmExe set $ServiceName AppStopMethodWindow 1500 | Out-Null
+    & $NssmExe set $ServiceName AppStopMethodThreads 1500 | Out-Null
+    & $NssmExe set $ServiceName AppKillProcessTree 1 | Out-Null
     & $NssmExe set $ServiceName AppThrottle 5000 | Out-Null
     & $NssmExe set $ServiceName AppExit Default Restart | Out-Null
 
@@ -330,31 +341,48 @@ function Stop-ServiceCleanly {
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if (-not $svc -or $svc.Status -eq "Stopped") { return }
 
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & $NssmExe stop $ServiceName 2>&1 | Out-Null
-    } finally {
-        $ErrorActionPreference = $prevEap
+    # Only send NSSM stop if service can currently accept control messages (not already StopPending)
+    $stopProc = $null
+    if ($svc.Status -eq "Running" -or $svc.Status -eq "Paused") {
+        $stopProc = Start-Process -FilePath $NssmExe -ArgumentList "stop `"$ServiceName`"" -NoNewWindow -PassThru
+        $null = $stopProc.WaitForExit(4000)
     }
 
-    # Wait up to 10s for TUN interface & sockets to release cleanly
-    $deadline = (Get-Date).AddSeconds(10)
+    # Wait up to 4s for graceful shutdown
+    $deadline = (Get-Date).AddSeconds(4)
     while ((Get-Date) -lt $deadline) {
         $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
         if (-not $svc -or $svc.Status -eq "Stopped") { break }
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds 250
+    }
+
+    if ($stopProc -and (-not $stopProc.HasExited)) {
+        Stop-Process -Id $stopProc.Id -Force -ErrorAction SilentlyContinue
+    }
+
+    # If stuck in StopPending/Paused, force-kill both sing-box.exe and the NSSM service wrapper
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne "Stopped") {
+        Write-Warn "Service stuck in $($svc.Status); force-terminating lingering processes..."
+        Get-CimInstance Win32_Process -Filter "Name = 'sing-box.exe' OR Name = 'nssm.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
+        $killDeadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $killDeadline) {
+            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+            if (-not $svc -or $svc.Status -eq "Stopped") { break }
+            Start-Sleep -Milliseconds 250
+        }
     }
     Start-Sleep -Milliseconds 300
 }
 
 function Start-And-VerifyService {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & $NssmExe start $ServiceName 2>&1 | Out-Null
-    } finally {
-        $ErrorActionPreference = $prevEap
+    $startProc = Start-Process -FilePath $NssmExe -ArgumentList "start `"$ServiceName`"" -NoNewWindow -PassThru
+    $null = $startProc.WaitForExit(8000)
+    if (-not $startProc.HasExited) {
+        Stop-Process -Id $startProc.Id -Force -ErrorAction SilentlyContinue
     }
 
     Start-Sleep -Milliseconds 1500
@@ -550,8 +578,14 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
         "uninstall" {
             Write-Info "Stopping and removing service '$ServiceName'..."
             if (Test-Path $NssmExe) {
-                & $NssmExe stop $ServiceName 2>$null | Out-Null
-                & $NssmExe remove $ServiceName confirm 2>$null | Out-Null
+                Stop-ServiceCleanly
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    & $NssmExe remove $ServiceName confirm 2>&1 | Out-Null
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
             } else {
                 sc.exe delete $ServiceName 2>$null | Out-Null
             }
@@ -579,34 +613,34 @@ try {
         Invoke-Action -SelectedAction $Action -SelectedConfig $ConfigPath -SelectedChannel $chan
     } else {
         while ($true) {
-            Clear-Host
-            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-            $statusLabel = if ($svc) { "$($svc.Status)" } else { "Not Installed" }
-            $ver = Get-InstalledSingBoxVersion
-            $chan = Get-ReleaseChannel
-            $verSuffix = if ($ver) { " | Core: v$ver ($chan)" } else { " | Channel: $chan" }
-            $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-            $autoLabel = if ($task) { "ON" } else { "OFF" }
-
-            Write-Host "==========================================================" -ForegroundColor Cyan
-            Write-Host "   sing-box Windows Service Manager (NSSM)                " -ForegroundColor Cyan
-            Write-Host "   Status: $statusLabel$verSuffix" -ForegroundColor White
-            Write-Host "==========================================================" -ForegroundColor Cyan
-            Write-Host "  [1] Install / Reconfigure Service"
-            Write-Host "  [2] Update sing-box Core ($chan) & Manager Script"
-            Write-Host "  [3] Switch Release Channel [Stable <-> Pre-Release]"
-            Write-Host "  [4] Validate Config & Restart Service"
-            Write-Host "  [5] Start / Stop Service"
-            Write-Host "  [6] Edit config.json (with Auto-Validation)"
-            Write-Host "  [7] Show Service Status & Details"
-            Write-Host "  [8] View Logs (Recent / Live Tail)"
-            Write-Host "  [9] Toggle Weekly Auto-Update [Currently: $autoLabel]"
-            Write-Host " [10] Uninstall Service & Clean Up"
-            Write-Host "  [0] Exit"
-            Write-Host "==========================================================" -ForegroundColor Cyan
-
-            $choice = Read-Host "Select an option"
             try {
+                Clear-Host
+                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                $statusLabel = if ($svc) { "$($svc.Status)" } else { "Not Installed" }
+                $ver = Get-InstalledSingBoxVersion
+                $chan = Get-ReleaseChannel
+                $verSuffix = if ($ver) { " | Core: v$ver ($chan)" } else { " | Channel: $chan" }
+                $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                $autoLabel = if ($task) { "ON" } else { "OFF" }
+
+                Write-Host "==========================================================" -ForegroundColor Cyan
+                Write-Host "   sing-box Windows Service Manager (NSSM)                " -ForegroundColor Cyan
+                Write-Host "   Status: $statusLabel$verSuffix" -ForegroundColor White
+                Write-Host "==========================================================" -ForegroundColor Cyan
+                Write-Host "  [1] Install / Reconfigure Service"
+                Write-Host "  [2] Update sing-box Core ($chan) & Manager Script"
+                Write-Host "  [3] Switch Release Channel [Stable <-> Pre-Release]"
+                Write-Host "  [4] Validate Config & Restart Service"
+                Write-Host "  [5] Start / Stop Service"
+                Write-Host "  [6] Edit config.json (with Auto-Validation)"
+                Write-Host "  [7] Show Service Status & Details"
+                Write-Host "  [8] View Logs (Recent / Live Tail)"
+                Write-Host "  [9] Toggle Weekly Auto-Update [Currently: $autoLabel]"
+                Write-Host " [10] Uninstall Service & Clean Up"
+                Write-Host "  [0] Exit"
+                Write-Host "==========================================================" -ForegroundColor Cyan
+
+                $choice = Read-Host "Select an option"
                 switch ($choice) {
                     "1" {
                         $selectedChan = Resolve-ChannelInteractive
@@ -643,10 +677,22 @@ try {
                 }
             } catch {
                 Write-Host "[ERROR] $_" -ForegroundColor Red
+                if ($_.ScriptStackTrace) {
+                    Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
+                }
             }
             Write-Host ""
             Read-Host "Press Enter to continue"
         }
+    }
+}
+catch {
+    Write-Host "[FATAL ERROR] $_" -ForegroundColor Red
+    if ($_.ScriptStackTrace) {
+        Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
+    }
+    if (-not $Action) {
+        Read-Host "Press Enter to close"
     }
 }
 finally {
