@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Interactive & unattended Windows Service installer for sing-box (via NSSM).
+    Interactive & unattended Windows background runner for sing-box (Native Scheduled Task, zero external dependencies).
 .USAGE
     Interactive (one-liner):
         irm https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1 | iex
@@ -34,6 +34,10 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+if ($ScriptUrl -notmatch "^https://") {
+    throw "Security error: -ScriptUrl must use HTTPS."
+}
+
 # --- Auto-Elevate to Administrator (EncodedCommand-safe) ---
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
@@ -63,16 +67,16 @@ if (-not $isAdmin) {
     return
 }
 
-$TempDir      = Join-Path $env:TEMP "singbox-setup-$(Get-Random)"
-$LogDir       = Join-Path $InstallDir "logs"
-$LogFile      = Join-Path $LogDir "sing-box.log"
-$ExePath      = Join-Path $InstallDir "sing-box.exe"
-$NssmExe      = Join-Path $InstallDir "nssm.exe"
-$TargetConfig = Join-Path $InstallDir "config.json"
-$BackupConfig = Join-Path $InstallDir "config.json.bak"
-$LocalScript  = Join-Path $InstallDir "install.ps1"
-$ChannelFile  = Join-Path $InstallDir "channel.txt"
-$TaskName     = "sing-box-auto-update"
+$TempDir        = Join-Path $env:TEMP ("singbox-setup-" + [System.IO.Path]::GetRandomFileName())
+$LogDir         = Join-Path $InstallDir "logs"
+$LogFile        = Join-Path $LogDir "sing-box.log"
+$ExePath        = Join-Path $InstallDir "sing-box.exe"
+$LegacyNssmExe  = Join-Path $InstallDir "nssm.exe"
+$TargetConfig   = Join-Path $InstallDir "config.json"
+$BackupConfig   = Join-Path $InstallDir "config.json.bak"
+$LocalScript    = Join-Path $InstallDir "install.ps1"
+$ChannelFile    = Join-Path $InstallDir "channel.txt"
+$UpdateTaskName = "$ServiceName-auto-update"
 
 function Write-Info([string]$msg) { Write-Host "[INFO]  $msg" -ForegroundColor Cyan }
 function Write-Ok([string]$msg)   { Write-Host "[OK]    $msg" -ForegroundColor Green }
@@ -83,6 +87,26 @@ function Get-CpuArch {
         "AMD64" { return "amd64" }
         "ARM64" { return "arm64" }
         default { throw "Unsupported CPU architecture: $env:PROCESSOR_ARCHITECTURE" }
+    }
+}
+
+function Protect-SensitiveFile([string]$FilePath) {
+    if (-not (Test-Path $FilePath)) { return }
+    try {
+        # Restrict ACLs to SYSTEM and Builtin Administrators only
+        & icacls.exe $FilePath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" 2>$null | Out-Null
+    } catch {
+        Write-Warn "Could not tighten ACLs on ${FilePath}: $_"
+    }
+}
+
+function Test-PowerShellSyntax([string]$FilePath) {
+    $tokens = $null
+    $errors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($FilePath, [ref]$tokens, [ref]$errors)
+    if ($errors -and $errors.Count -gt 0) {
+        $firstErr = $errors[0].Message
+        throw "Downloaded script failed PowerShell syntax check: $firstErr"
     }
 }
 
@@ -116,6 +140,16 @@ function Set-ReleaseChannel([string]$Channel) {
     Set-Content -Path $ChannelFile -Value $Channel -Encoding ASCII -NoNewline
 }
 
+function Get-RunnerState {
+    $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+    if (-not $task) { return "Not Installed" }
+    $procRunning = $null -ne (Get-CimInstance Win32_Process -Filter "Name = 'sing-box.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($ExePath, [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($procRunning) { return "Running" }
+    if ($task.State -eq "Disabled") { return "Disabled" }
+    return "Stopped"
+}
+
 function Save-SelfForCli {
     param([switch]$ForceRemoteRefresh)
     try {
@@ -125,11 +159,16 @@ function Save-SelfForCli {
         if ((-not $ForceRemoteRefresh) -and $PSCommandPath -and (Test-Path $PSCommandPath) -and ($PSCommandPath -ne $LocalScript)) {
             Copy-Item -Path $PSCommandPath -Destination $stagedScript -Force
         } else {
-            $fetchUrl = if ($ScriptUrl -match "\?") { "$ScriptUrl&t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" } else { "$ScriptUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" }
+            $fetchUrl = if ($ScriptUrl -match "\?") {
+                "$ScriptUrl&t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+            } else {
+                "$ScriptUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+            }
             Invoke-WebRequest -Uri $fetchUrl -OutFile $stagedScript -UseBasicParsing
         }
 
         if ((Test-Path $stagedScript) -and ((Get-Item $stagedScript).Length -gt 1024)) {
+            Test-PowerShellSyntax $stagedScript
             Move-Item -Path $stagedScript -Destination $LocalScript -Force
         }
 
@@ -179,6 +218,32 @@ function Get-SingBoxRelease([string]$Channel) {
     }
 }
 
+function Verify-ReleaseSha256 {
+    param(
+        [object]$Release,
+        [string]$AssetName,
+        [string]$LocalZipPath
+    )
+    $shaAsset = $Release.assets | Where-Object { $_.name -match "\.sha256sum$" } | Select-Object -First 1
+    if (-not $shaAsset) {
+        Write-Warn "Release $($Release.tag_name) has no .sha256sum file; skipping hash check."
+        return
+    }
+    $shaFile = Join-Path $TempDir $shaAsset.name
+    Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaFile -UseBasicParsing
+    $escapedName = [regex]::Escape($AssetName)
+    $matchLine = Get-Content $shaFile | Where-Object { $_ -match "\b$escapedName\s*$" } | Select-Object -First 1
+    if (-not $matchLine) {
+        throw "Could not find SHA256 entry for $AssetName in $($shaAsset.name)."
+    }
+    $expectedHash = ($matchLine.Trim() -split "\s+")[0].ToUpperInvariant()
+    $actualHash = (Get-FileHash -Path $LocalZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "SHA256 mismatch for $AssetName! Expected $expectedHash, got $actualHash."
+    }
+    Write-Ok "Verified SHA256 checksum for $AssetName."
+}
+
 function Install-SingBoxBinary {
     param(
         [switch]$SkipIfLatest,
@@ -207,47 +272,17 @@ function Install-SingBoxBinary {
     Write-Info "Downloading $($asset.name) ($($release.tag_name) - $tagType)..."
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipFile -UseBasicParsing
 
-    Expand-Archive -Path $zipFile -DestinationPath $TempDir -Force
-    $extractedExe = Get-ChildItem -Path $TempDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+    Verify-ReleaseSha256 -Release $release -AssetName $asset.name -LocalZipPath $zipFile
+
+    $extractDir = Join-Path $TempDir "extracted"
+    Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force
+    $extractedExe = Get-ChildItem -Path $extractDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
     if (-not $extractedExe) { throw "sing-box.exe not found inside archive." }
 
     Copy-Item -Path $extractedExe.FullName -Destination $ExePath -Force
     Set-ReleaseChannel $Channel
     Write-Ok "Installed sing-box $($release.tag_name) ($tagType) to $ExePath"
     return $true
-}
-
-function Install-NssmBinary {
-    if (Test-Path $NssmExe) { return }
-
-    $nssmZip = Join-Path $TempDir "nssm.zip"
-    New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
-
-    $mirrors = @(
-        "https://nssm.cc/ci/nssm-2.24-101-g897c7ad.zip",
-        "https://nssm.cc/release/nssm-2.24.zip"
-    )
-
-    $downloaded = $false
-    foreach ($url in $mirrors) {
-        try {
-            Write-Info "Downloading NSSM service wrapper from $url..."
-            Invoke-WebRequest -Uri $url -OutFile $nssmZip -UseBasicParsing
-            $downloaded = $true
-            break
-        } catch {
-            Write-Warn "Mirror failed ($url): $_"
-        }
-    }
-    if (-not $downloaded) { throw "Failed to download NSSM from all configured mirrors." }
-
-    Expand-Archive -Path $nssmZip -DestinationPath (Join-Path $TempDir "nssm") -Force
-    $extractedNssm = Get-ChildItem -Path (Join-Path $TempDir "nssm") -Filter "nssm.exe" -Recurse |
-        Where-Object { $_.FullName -match "win64" } | Select-Object -First 1
-    if (-not $extractedNssm) { throw "nssm.exe not found in archive." }
-
-    Copy-Item -Path $extractedNssm.FullName -Destination $NssmExe -Force
-    Write-Ok "Installed nssm.exe"
 }
 
 function Test-SingBoxConfigFile([string]$PathToCheck) {
@@ -266,6 +301,19 @@ function Test-SingBoxConfigFile([string]$PathToCheck) {
     if ($exitCode -ne 0) {
         throw "Configuration validation failed:`n$($output -join "`n")"
     }
+
+    # Optional security hygiene warning if config is standard JSON
+    try {
+        $cfgObj = Get-Content $PathToCheck -Raw | ConvertFrom-Json -ErrorAction Stop
+        if ($cfgObj.experimental -and $cfgObj.experimental.clash_api) {
+            $ctrl = "$($cfgObj.experimental.clash_api.external_controller)"
+            $secret = "$($cfgObj.experimental.clash_api.secret)"
+            if (($ctrl -match "^(0\.0\.0\.0|\[::\]|::):") -and [string]::IsNullOrWhiteSpace($secret)) {
+                Write-Warn "Security notice: clash_api.external_controller ($ctrl) is bound to all interfaces without a secret."
+            }
+        }
+    } catch {}
+
     Write-Ok "Configuration syntax and schema check passed."
 }
 
@@ -275,8 +323,10 @@ function Stage-And-InstallConfig([string]$SourceConfig) {
     New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
     $stagedConfig = Join-Path $TempDir "config.staged.json"
 
-    if ($SourceConfig -match "^https?://") {
-        Write-Info "Downloading config.json from URL..."
+    if ($SourceConfig -match "^http://") {
+        throw "Security error: Plaintext HTTP URLs are blocked for config.json. Use HTTPS or a local file path."
+    } elseif ($SourceConfig -match "^https://") {
+        Write-Info "Downloading config.json over HTTPS..."
         Invoke-WebRequest -Uri $SourceConfig -OutFile $stagedConfig -UseBasicParsing
     } elseif (Test-Path $SourceConfig) {
         Copy-Item -Path $SourceConfig -Destination $stagedConfig -Force
@@ -289,114 +339,131 @@ function Stage-And-InstallConfig([string]$SourceConfig) {
 
     if (Test-Path $TargetConfig) {
         Copy-Item -Path $TargetConfig -Destination $BackupConfig -Force
+        Protect-SensitiveFile $BackupConfig
         Write-Info "Backed up previous config to $BackupConfig"
     }
     Move-Item -Path $stagedConfig -Destination $TargetConfig -Force
-    Write-Ok "Installed validated config.json to $TargetConfig"
+    Protect-SensitiveFile $TargetConfig
+    Write-Ok "Installed validated config.json to $TargetConfig (ACLs restricted to SYSTEM/Admins)."
 }
 
-function Register-NssmService {
-    $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if ($existing) {
-        Stop-ServiceCleanly
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            & $NssmExe remove $ServiceName confirm 2>&1 | Out-Null
-        } finally {
-            $ErrorActionPreference = $prevEap
+function Remove-LegacyNssmIfPresent {
+    $legacySvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($legacySvc) {
+        Write-Info "Migrating away from legacy Windows Service '$ServiceName'..."
+        if (Test-Path $LegacyNssmExe) {
+            & $LegacyNssmExe stop $ServiceName 2>$null | Out-Null
+            & $LegacyNssmExe remove $ServiceName confirm 2>$null | Out-Null
+        }
+        sc.exe stop $ServiceName 2>$null | Out-Null
+        sc.exe delete $ServiceName 2>$null | Out-Null
+    }
+    Get-CimInstance Win32_Process -Filter "Name = 'nssm.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $LegacyNssmExe) {
+        Remove-Item -Path $LegacyNssmExe -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Register-SingBoxTask {
+    Remove-LegacyNssmIfPresent
+
+    if (Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue) {
+        Stop-RunnerCleanly
+        Unregister-ScheduledTask -TaskName $ServiceName -Confirm:$false
+    }
+
+    Write-Info "Registering native Windows Scheduled Task '$ServiceName' (SYSTEM @ Boot)..."
+
+    # cmd.exe /c forwards sing-box.exe exit codes for crash recovery while capturing stdout/stderr to sing-box.log
+    $cmdArgs = "/c `"`"$ExePath`" run -c `"$TargetConfig`" -D `"$InstallDir`" >> `"$LogFile`" 2>&1`""
+    $taskAction  = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $cmdArgs -WorkingDirectory $InstallDir
+    $taskTrigger = New-ScheduledTaskTrigger -AtStartup
+    $principal   = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings    = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -RestartCount 999 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -MultipleInstances IgnoreNew
+
+    Register-ScheduledTask -TaskName $ServiceName -Action $taskAction -Trigger $taskTrigger -Principal $principal -Settings $settings | Out-Null
+
+    # Scope firewall rule to Private & Domain profiles (exclude Public Wi-Fi)
+    $existingRule = Get-NetFirewallRule -DisplayName "sing-box Core" -ErrorAction SilentlyContinue
+    if ($existingRule) {
+        Set-NetFirewallRule -DisplayName "sing-box Core" -Program $ExePath -Profile Private,Domain -Action Allow | Out-Null
+    } else {
+        New-NetFirewallRule -DisplayName "sing-box Core" -Direction Inbound -Program $ExePath -Action Allow -Profile Private,Domain | Out-Null
+    }
+    Write-Ok "Scheduled Task '$ServiceName' registered."
+}
+
+function Rotate-LogIfNeeded {
+    if (Test-Path $LogFile) {
+        $size = (Get-Item $LogFile).Length
+        if ($size -gt 10485760) {
+            $oldLog = "$LogFile.old"
+            Move-Item -Path $LogFile -Destination $oldLog -Force -ErrorAction SilentlyContinue
         }
     }
-
-    Write-Info "Registering Windows service '$ServiceName' via NSSM..."
-    & $NssmExe install $ServiceName $ExePath | Out-Null
-    & $NssmExe set $ServiceName AppParameters "run -c \`"$TargetConfig\`"" | Out-Null
-    & $NssmExe set $ServiceName AppDirectory $InstallDir | Out-Null
-    & $NssmExe set $ServiceName DisplayName "sing-box Proxy Service" | Out-Null
-    & $NssmExe set $ServiceName Description "sing-box universal proxy platform managed by NSSM" | Out-Null
-    & $NssmExe set $ServiceName Start SERVICE_AUTO_START | Out-Null
-
-    # Logging & automatic rotation (10 MB cap)
-    & $NssmExe set $ServiceName AppStdout $LogFile | Out-Null
-    & $NssmExe set $ServiceName AppStderr $LogFile | Out-Null
-    & $NssmExe set $ServiceName AppRotateFiles 1 | Out-Null
-    & $NssmExe set $ServiceName AppRotateOnline 1 | Out-Null
-    & $NssmExe set $ServiceName AppRotateBytes 10485760 | Out-Null
-
-    # Fast shutdown & crash recovery (prevents StopPending hangs on TUN teardown)
-    & $NssmExe set $ServiceName AppStopMethodConsole 1500 | Out-Null
-    & $NssmExe set $ServiceName AppStopMethodWindow 1500 | Out-Null
-    & $NssmExe set $ServiceName AppStopMethodThreads 1500 | Out-Null
-    & $NssmExe set $ServiceName AppKillProcessTree 1 | Out-Null
-    & $NssmExe set $ServiceName AppThrottle 5000 | Out-Null
-    & $NssmExe set $ServiceName AppExit Default Restart | Out-Null
-
-    if (-not (Get-NetFirewallRule -DisplayName "sing-box Core" -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -DisplayName "sing-box Core" -Direction Inbound -Program $ExePath -Action Allow -Profile Any | Out-Null
-    }
-    Write-Ok "Service '$ServiceName' registered."
 }
 
-function Stop-ServiceCleanly {
-    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if (-not $svc -or $svc.Status -eq "Stopped") { return }
-
-    # Only send NSSM stop if service can currently accept control messages (not already StopPending)
-    $stopProc = $null
-    if ($svc.Status -eq "Running" -or $svc.Status -eq "Paused") {
-        $stopProc = Start-Process -FilePath $NssmExe -ArgumentList "stop `"$ServiceName`"" -NoNewWindow -PassThru
-        $null = $stopProc.WaitForExit(4000)
+function Stop-RunnerCleanly {
+    $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+    if ($task -and $task.State -eq "Running") {
+        Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
     }
 
-    # Wait up to 4s for graceful shutdown
-    $deadline = (Get-Date).AddSeconds(4)
+    # Wait briefly for graceful TUN interface release
+    $deadline = (Get-Date).AddSeconds(3)
     while ((Get-Date) -lt $deadline) {
-        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-        if (-not $svc -or $svc.Status -eq "Stopped") { break }
+        $running = Get-CimInstance Win32_Process -Filter "Name = 'sing-box.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($ExePath, [System.StringComparison]::OrdinalIgnoreCase) }
+        if (-not $running) { break }
         Start-Sleep -Milliseconds 250
     }
 
-    if ($stopProc -and (-not $stopProc.HasExited)) {
-        Stop-Process -Id $stopProc.Id -Force -ErrorAction SilentlyContinue
-    }
+    # Force-terminate any lingering sing-box.exe or wrapper cmd.exe from InstallDir
+    Get-CimInstance Win32_Process -Filter "Name = 'sing-box.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($ExePath, [System.StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-    # If stuck in StopPending/Paused, force-kill both sing-box.exe and the NSSM service wrapper
-    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if ($svc -and $svc.Status -ne "Stopped") {
-        Write-Warn "Service stuck in $($svc.Status); force-terminating lingering processes..."
-        Get-CimInstance Win32_Process -Filter "Name = 'sing-box.exe' OR Name = 'nssm.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$ExePath*") } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-        $killDeadline = (Get-Date).AddSeconds(5)
-        while ((Get-Date) -lt $killDeadline) {
-            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-            if (-not $svc -or $svc.Status -eq "Stopped") { break }
-            Start-Sleep -Milliseconds 250
-        }
-    }
     Start-Sleep -Milliseconds 300
 }
 
-function Start-And-VerifyService {
-    $startProc = Start-Process -FilePath $NssmExe -ArgumentList "start `"$ServiceName`"" -NoNewWindow -PassThru
-    $null = $startProc.WaitForExit(8000)
-    if (-not $startProc.HasExited) {
-        Stop-Process -Id $startProc.Id -Force -ErrorAction SilentlyContinue
+function Start-And-VerifyRunner {
+    $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+    if (-not $task) {
+        throw "Scheduled Task '$ServiceName' is not registered. Run Install first."
     }
 
+    Rotate-LogIfNeeded
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+
+    if ($task.State -eq "Disabled") {
+        Enable-ScheduledTask -TaskName $ServiceName | Out-Null
+    }
+    Start-ScheduledTask -TaskName $ServiceName
+
     Start-Sleep -Milliseconds 1500
-    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if (-not $svc -or $svc.Status -ne "Running") {
-        $state = if ($svc) { $svc.Status } else { "Missing" }
-        Write-Host "[ERROR] Service '$ServiceName' failed to stay running (Current state: $state)." -ForegroundColor Red
+    $state = Get-RunnerState
+    if ($state -ne "Running") {
+        Write-Host "[ERROR] Task '$ServiceName' failed to stay running (Current state: $state)." -ForegroundColor Red
         if (Test-Path $LogFile) {
             Write-Host "--- Recent Log Output ---" -ForegroundColor Yellow
             Get-Content $LogFile -Tail 15
         }
-        throw "Service startup check failed."
+        throw "Runner startup check failed."
     }
-    Write-Ok "Service '$ServiceName' is verified Running. Type 'sing-box' anytime to manage."
+    Write-Ok "Background task '$ServiceName' is verified Running. Type 'sing-box' anytime to manage."
 }
 
 function Resolve-ChannelInteractive {
@@ -425,19 +492,19 @@ function Resolve-ConfigInteractive([string]$ProvidedPath) {
 
     Write-Host ""
     if ($detected) {
-        $inputPath = Read-Host "Enter path or URL to config.json [Press Enter for: $detected]"
+        $inputPath = Read-Host "Enter path or HTTPS URL to config.json [Press Enter for: $detected]"
         if ([string]::IsNullOrWhiteSpace($inputPath)) { return $detected }
         return $inputPath.Trim('"')
     } else {
-        $inputPath = Read-Host "Enter path or URL to config.json (leave blank to install binaries only)"
+        $inputPath = Read-Host "Enter path or HTTPS URL to config.json (leave blank to install binaries only)"
         return $inputPath.Trim('"')
     }
 }
 
 function Toggle-AutoUpdateTask {
-    $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $existingTask = Get-ScheduledTask -TaskName $UpdateTaskName -ErrorAction SilentlyContinue
     if ($existingTask) {
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        Unregister-ScheduledTask -TaskName $UpdateTaskName -Confirm:$false
         Write-Ok "Disabled weekly auto-update scheduled task."
     } else {
         if (-not (Test-Path $LocalScript)) {
@@ -447,13 +514,13 @@ function Toggle-AutoUpdateTask {
         $taskTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 4:00AM
         $principal   = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
         $settings    = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-        Register-ScheduledTask -TaskName $TaskName -Action $taskAction -Trigger $taskTrigger -Principal $principal -Settings $settings | Out-Null
+        Register-ScheduledTask -TaskName $UpdateTaskName -Action $taskAction -Trigger $taskTrigger -Principal $principal -Settings $settings | Out-Null
         Write-Ok "Enabled weekly auto-update task (Sundays at 4:00 AM, follows active release channel)."
     }
 }
 
 function Switch-ChannelAndUpdate {
-    if (-not (Test-Path $NssmExe)) { throw "sing-box is not installed in $InstallDir. Run Install first." }
+    if (-not (Test-Path $ExePath)) { throw "sing-box is not installed in $InstallDir. Run Install first." }
     $current = Get-ReleaseChannel
     $next = if ($current -eq "prerelease") { "stable" } else { "prerelease" }
     Write-Info "Switching release channel from '$current' to '$next'..."
@@ -461,9 +528,9 @@ function Switch-ChannelAndUpdate {
     $updated = Install-SingBoxBinary -SkipIfLatest -Channel $next
     if ($updated) {
         Write-Info "Stopping '$ServiceName' to apply $next core..."
-        Stop-ServiceCleanly
+        Stop-RunnerCleanly
         if (Test-Path $TargetConfig) { Test-SingBoxConfigFile $TargetConfig }
-        Start-And-VerifyService
+        Start-And-VerifyRunner
     }
 }
 
@@ -473,53 +540,53 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             New-Item -ItemType Directory -Path $InstallDir, $LogDir -Force | Out-Null
 
             Install-SingBoxBinary -Channel $SelectedChannel | Out-Null
-            Install-NssmBinary
 
             if ($SelectedConfig) {
                 Stage-And-InstallConfig $SelectedConfig
             }
 
-            Register-NssmService
+            Register-SingBoxTask
             Save-SelfForCli
 
             if (Test-Path $TargetConfig) {
+                Protect-SensitiveFile $TargetConfig
                 Test-SingBoxConfigFile $TargetConfig
-                Start-And-VerifyService
+                Start-And-VerifyRunner
             } else {
                 Write-Warn "No config.json supplied. Place it at $TargetConfig and run Restart."
             }
         }
 
         "update" {
-            if (-not (Test-Path $NssmExe)) { throw "sing-box is not installed in $InstallDir." }
+            if (-not (Test-Path $ExePath)) { throw "sing-box is not installed in $InstallDir." }
             Save-SelfForCli -ForceRemoteRefresh
             $channel = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
             $updated = Install-SingBoxBinary -SkipIfLatest -Channel $channel
             if ($updated) {
                 Write-Info "Stopping '$ServiceName' to apply binary update..."
-                Stop-ServiceCleanly
+                Stop-RunnerCleanly
                 if (Test-Path $TargetConfig) { Test-SingBoxConfigFile $TargetConfig }
-                Start-And-VerifyService
+                Start-And-VerifyRunner
             }
         }
 
         "restart" {
             Test-SingBoxConfigFile $TargetConfig
             Write-Info "Restarting '$ServiceName'..."
-            Stop-ServiceCleanly
-            Start-And-VerifyService
+            Stop-RunnerCleanly
+            Start-And-VerifyRunner
         }
 
         "start" {
             Test-SingBoxConfigFile $TargetConfig
             Write-Info "Starting '$ServiceName'..."
-            Start-And-VerifyService
+            Start-And-VerifyRunner
         }
 
         "stop" {
             Write-Info "Stopping '$ServiceName'..."
-            Stop-ServiceCleanly
-            Write-Ok "Service '$ServiceName' stopped."
+            Stop-RunnerCleanly
+            Write-Ok "Background task '$ServiceName' stopped."
         }
 
         "edit" {
@@ -527,20 +594,23 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 throw "No config.json found at $TargetConfig. Run Install first."
             }
             Copy-Item -Path $TargetConfig -Destination $BackupConfig -Force
+            Protect-SensitiveFile $BackupConfig
             Write-Info "Opening $TargetConfig in Notepad (close Notepad when finished)..."
             Start-Process notepad.exe -ArgumentList "`"$TargetConfig`"" -Wait
             try {
                 Test-SingBoxConfigFile $TargetConfig
+                Protect-SensitiveFile $TargetConfig
                 $ans = Read-Host "Config is valid. Restart '$ServiceName' now? [Y/n]"
                 if ($ans -notmatch "^[Nn]$") {
-                    Stop-ServiceCleanly
-                    Start-And-VerifyService
+                    Stop-RunnerCleanly
+                    Start-And-VerifyRunner
                 }
             } catch {
                 Write-Host "[ERROR] $_" -ForegroundColor Red
                 $restore = Read-Host "Restore previous working backup (config.json.bak)? [Y/n]"
                 if ($restore -notmatch "^[Nn]$") {
                     Copy-Item -Path $BackupConfig -Destination $TargetConfig -Force
+                    Protect-SensitiveFile $TargetConfig
                     Write-Ok "Restored previous config.json from backup."
                 }
             }
@@ -556,17 +626,18 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
         }
 
         "status" {
-            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-            $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            $state = Get-RunnerState
+            $updTask = Get-ScheduledTask -TaskName $UpdateTaskName -ErrorAction SilentlyContinue
             Write-Host ""
-            if (-not $svc) {
-                Write-Warn "Service '$ServiceName' is not installed."
+            if ($state -eq "Not Installed") {
+                Write-Warn "Scheduled Task '$ServiceName' is not installed."
             } else {
                 $ver = Get-InstalledSingBoxVersion
                 $verLabel = if ($ver) { "v$ver" } else { "unknown" }
                 $chan = Get-ReleaseChannel
-                $autoUpd = if ($task) { "Enabled (Sundays 04:00)" } else { "Disabled" }
-                Write-Host "  Service     : $($svc.Name) [$($svc.Status)]" -ForegroundColor Green
+                $autoUpd = if ($updTask) { "Enabled (Sundays 04:00)" } else { "Disabled" }
+                $color = if ($state -eq "Running") { "Green" } else { "Yellow" }
+                Write-Host "  Task        : $ServiceName [$state] (Native Scheduled Task)" -ForegroundColor $color
                 Write-Host "  Core        : $verLabel ($chan)"
                 Write-Host "  Auto-Update : $autoUpd"
                 Write-Host "  Config      : $TargetConfig"
@@ -576,21 +647,13 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
         }
 
         "uninstall" {
-            Write-Info "Stopping and removing service '$ServiceName'..."
-            if (Test-Path $NssmExe) {
-                Stop-ServiceCleanly
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = "Continue"
-                try {
-                    & $NssmExe remove $ServiceName confirm 2>&1 | Out-Null
-                } finally {
-                    $ErrorActionPreference = $prevEap
-                }
-            } else {
-                sc.exe delete $ServiceName 2>$null | Out-Null
-            }
+            Write-Info "Stopping and removing '$ServiceName'..."
+            Stop-RunnerCleanly
+            Remove-LegacyNssmIfPresent
+
+            Unregister-ScheduledTask -TaskName $ServiceName -Confirm:$false -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $UpdateTaskName -Confirm:$false -ErrorAction SilentlyContinue
             Remove-NetFirewallRule -DisplayName "sing-box Core" -ErrorAction SilentlyContinue
-            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 
             $binDir = Join-Path $InstallDir "bin"
             $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -615,28 +678,27 @@ try {
         while ($true) {
             try {
                 Clear-Host
-                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-                $statusLabel = if ($svc) { "$($svc.Status)" } else { "Not Installed" }
+                $statusLabel = Get-RunnerState
                 $ver = Get-InstalledSingBoxVersion
                 $chan = Get-ReleaseChannel
                 $verSuffix = if ($ver) { " | Core: v$ver ($chan)" } else { " | Channel: $chan" }
-                $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-                $autoLabel = if ($task) { "ON" } else { "OFF" }
+                $updTask = Get-ScheduledTask -TaskName $UpdateTaskName -ErrorAction SilentlyContinue
+                $autoLabel = if ($updTask) { "ON" } else { "OFF" }
 
                 Write-Host "==========================================================" -ForegroundColor Cyan
-                Write-Host "   sing-box Windows Service Manager (NSSM)                " -ForegroundColor Cyan
+                Write-Host "   sing-box Windows Manager (Native Scheduled Task)       " -ForegroundColor Cyan
                 Write-Host "   Status: $statusLabel$verSuffix" -ForegroundColor White
                 Write-Host "==========================================================" -ForegroundColor Cyan
-                Write-Host "  [1] Install / Reconfigure Service"
+                Write-Host "  [1] Install / Reconfigure Background Task"
                 Write-Host "  [2] Update sing-box Core ($chan) & Manager Script"
                 Write-Host "  [3] Switch Release Channel [Stable <-> Pre-Release]"
-                Write-Host "  [4] Validate Config & Restart Service"
-                Write-Host "  [5] Start / Stop Service"
+                Write-Host "  [4] Validate Config & Restart Task"
+                Write-Host "  [5] Start / Stop Task"
                 Write-Host "  [6] Edit config.json (with Auto-Validation)"
-                Write-Host "  [7] Show Service Status & Details"
+                Write-Host "  [7] Show Status & Details"
                 Write-Host "  [8] View Logs (Recent / Live Tail)"
                 Write-Host "  [9] Toggle Weekly Auto-Update [Currently: $autoLabel]"
-                Write-Host " [10] Uninstall Service & Clean Up"
+                Write-Host " [10] Uninstall & Clean Up"
                 Write-Host "  [0] Exit"
                 Write-Host "==========================================================" -ForegroundColor Cyan
 
@@ -651,9 +713,9 @@ try {
                     "3" { Switch-ChannelAndUpdate }
                     "4" { Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
                     "5" {
-                        $currentSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-                        if (-not $currentSvc) { Write-Warn "Service is not installed." }
-                        elseif ($currentSvc.Status -eq "Running") { Invoke-Action -SelectedAction "stop" -SelectedConfig "" }
+                        $state = Get-RunnerState
+                        if ($state -eq "Not Installed") { Write-Warn "Task is not installed." }
+                        elseif ($state -eq "Running") { Invoke-Action -SelectedAction "stop" -SelectedConfig "" }
                         else { Invoke-Action -SelectedAction "start" -SelectedConfig "" }
                     }
                     "6" { Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
