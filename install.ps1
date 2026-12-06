@@ -11,7 +11,7 @@
 
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("", "install", "update", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
+    [ValidateSet("", "install", "update", "update-script", "update-core", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
     [string]$Action = "",
 
     [Parameter(Mandatory = $false)]
@@ -30,6 +30,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
+$ScriptVersion = "2.0.0"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -111,6 +112,8 @@ $TargetConfig     = Join-Path $InstallDir "config.json"
 $BackupConfig     = Join-Path $InstallDir "config.json.bak"
 $ConfigSourceFile = Join-Path $InstallDir "config-source.txt"
 $LocalScript      = Join-Path $InstallDir "install.ps1"
+$BackupScript     = Join-Path $InstallDir "install.ps1.bak"
+$ScriptMetaFile   = Join-Path $InstallDir "script-meta.json"
 $ChannelFile      = Join-Path $InstallDir "channel.txt"
 $UpdateTaskName   = "$ServiceName-auto-update"
 $RestartTaskName  = "$ServiceName-auto-restart"
@@ -330,6 +333,69 @@ function Get-RunnerState {
     return "Stopped"
 }
 
+# ==============================================================================
+# Manager Script Lifecycle: CLI Shim, Metadata, Multi-Source Update & Hot-Reload
+# ==============================================================================
+
+function Get-ScriptVersionFromFile([string]$FilePath) {
+    if (-not (Test-Path $FilePath)) { return $null }
+    try {
+        $head = (Get-Content -Path $FilePath -TotalCount 45 -ErrorAction SilentlyContinue) -join "`n"
+        if ($head -match '\$ScriptVersion\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    } catch {}
+    return "1.x"
+}
+
+function Get-ScriptMetadata {
+    $installedVer = if (Test-Path $LocalScript) { Get-ScriptVersionFromFile $LocalScript } else { $ScriptVersion }
+    $installedSha = if (Test-Path $LocalScript) { (Get-FileHash -Path $LocalScript -Algorithm SHA256).Hash } else { "" }
+    $meta = [ordered]@{
+        version   = $installedVer
+        sha256    = $installedSha
+        commitSha = ""
+        source    = "local"
+        updatedAt = ""
+    }
+    if (Test-Path $ScriptMetaFile) {
+        try {
+            $saved = Get-Content -Path $ScriptMetaFile -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            if ($saved.commitSha) { $meta.commitSha = "$($saved.commitSha)" }
+            if ($saved.source)    { $meta.source    = "$($saved.source)" }
+            if ($saved.updatedAt) { $meta.updatedAt = "$($saved.updatedAt)" }
+            if ($saved.sha256 -and $installedSha -and ($saved.sha256 -ne $installedSha)) {
+                # Local file was edited or replaced outside Update-ManagerScript
+                $meta.commitSha = ""
+                $meta.source    = "local-modified"
+            }
+        } catch {}
+    }
+    return [pscustomobject]$meta
+}
+
+function Save-ScriptMetadata {
+    param(
+        [string]$Version,
+        [string]$Sha256,
+        [string]$CommitSha = "",
+        [string]$Source = "local"
+    )
+    try {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        $payload = [ordered]@{
+            version   = $Version
+            sha256    = $Sha256
+            commitSha = $CommitSha
+            source    = $Source
+            updatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        } | ConvertTo-Json -Depth 2
+        [System.IO.File]::WriteAllText($ScriptMetaFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        Write-Warn "Could not write script metadata: $_"
+    }
+}
+
 function Ensure-CliWrapperAndPath {
     $binDir = Join-Path $InstallDir "bin"
     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
@@ -369,59 +435,202 @@ if "%~1"=="" (
     }
 }
 
-function Save-SelfForCli {
-    param([switch]$ForceRemoteRefresh)
-    $scriptUpdated = $false
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+function Resolve-GitHubScriptSpec([string]$Url) {
+    $clean = $Url.Trim()
+    if ($clean -match '^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$') {
+        return [pscustomobject]@{
+            IsGitHub = $true
+            Owner    = $Matches[1]
+            Repo     = $Matches[2]
+            Ref      = $Matches[3]
+            Path     = $Matches[4]
+        }
+    }
+    if ($clean -match '^https://github\.com/([^/]+)/([^/]+)/(?:blob|raw)/([^/]+)/(.+)$') {
+        return [pscustomobject]@{
+            IsGitHub = $true
+            Owner    = $Matches[1]
+            Repo     = $Matches[2]
+            Ref      = $Matches[3]
+            Path     = $Matches[4]
+        }
+    }
+    return [pscustomobject]@{ IsGitHub = $false }
+}
 
+function Install-StagedManagerScript {
+    param(
+        [Parameter(Mandatory = $true)][string]$StagedPath,
+        [string]$CommitSha = "",
+        [string]$SourceLabel = "local",
+        [switch]$QuietIfUnchanged
+    )
+
+    if (-not (Test-Path $StagedPath)) {
+        throw "Staged script file missing at $StagedPath."
+    }
+    $fileSize = (Get-Item $StagedPath).Length
+    if ($fileSize -lt 2048) {
+        throw "Downloaded script is unexpectedly small ($fileSize bytes); aborting update."
+    }
+
+    # Normalize BOM + CRLF before syntax check and hashing
+    $rawText = (Get-Content -Path $StagedPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+    if ($rawText -match "(?i)^\s*(<!DOCTYPE|<html|\{)") {
+        throw "Remote source returned non-PowerShell content (HTML/JSON) instead of install.ps1."
+    }
+    $normalizedText = ($rawText -replace "`r?`n", "`r`n")
+    [System.IO.File]::WriteAllText($StagedPath, $normalizedText, (New-Object System.Text.UTF8Encoding($false)))
+
+    # Validate full AST syntax before touching installed script
+    Test-PowerShellSyntax $StagedPath
+
+    $newHash = (Get-FileHash -Path $StagedPath -Algorithm SHA256).Hash
+    $oldHash = if (Test-Path $LocalScript) { (Get-FileHash -Path $LocalScript -Algorithm SHA256).Hash } else { "" }
+    $newVer  = Get-ScriptVersionFromFile $StagedPath
+    $oldVer  = if (Test-Path $LocalScript) { Get-ScriptVersionFromFile $LocalScript } else { $null }
+
+    if ($newHash -eq $oldHash) {
+        Remove-Item -Path $StagedPath -Force -ErrorAction SilentlyContinue
+        if (-not $QuietIfUnchanged) {
+            $shaNote = if ($CommitSha) { ", commit $($CommitSha.Substring(0, [Math]::Min(7, $CommitSha.Length)))" } else { "" }
+            Write-Info "Manager script is already up to date (v$newVer$shaNote)."
+        }
+        return $false
+    }
+
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    if (Test-Path $LocalScript) {
+        Copy-Item -Path $LocalScript -Destination $BackupScript -Force
+        Protect-SensitiveFile $BackupScript
+    }
+
+    Move-Item -Path $StagedPath -Destination $LocalScript -Force
+    Save-ScriptMetadata -Version $newVer -Sha256 $newHash -CommitSha $CommitSha -Source $SourceLabel
+    Ensure-CliWrapperAndPath
+
+    $verTransition = if ($oldVer -and ($oldVer -ne $newVer)) { "v$oldVer -> v$newVer" } else { "v$newVer" }
+    $commitNote    = if ($CommitSha) { " [commit $($CommitSha.Substring(0, [Math]::Min(7, $CommitSha.Length)))]" } else { "" }
+    Write-Ok "Updated manager script ($verTransition$commitNote) via $SourceLabel."
+    return $true
+}
+
+function Sync-LocalScriptToInstallDir {
     try {
         Ensure-CliWrapperAndPath
     } catch {
         Write-Warn "Could not configure 'sing-box' CLI wrapper in PATH: $_"
     }
 
+    if (-not $PSCommandPath -or -not (Test-Path $PSCommandPath)) { return $false }
     try {
-        $stagedScript = Join-Path $TempDir "install.ps1.new"
+        $resolvedSrc = (Resolve-Path $PSCommandPath).Path
+        $resolvedDst = if (Test-Path $LocalScript) { (Resolve-Path $LocalScript).Path } else { $LocalScript }
+        if ($resolvedSrc.Equals($resolvedDst, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+
         New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
-
-        if ((-not $ForceRemoteRefresh) -and $PSCommandPath -and (Test-Path $PSCommandPath) -and ($PSCommandPath -ne $LocalScript)) {
-            Copy-Item -Path $PSCommandPath -Destination $stagedScript -Force
-        } else {
-            $cleanUrl = $ScriptUrl.Trim()
-            if (-not (Test-ValidHttpsUri $cleanUrl)) {
-                throw "Invalid -ScriptUrl '$cleanUrl'. Set `$ScriptUrl to a valid https://raw.githubusercontent.com/.../install.ps1 URL."
-            }
-            $fetchUrl = if ($cleanUrl -match "\?") {
-                "$cleanUrl&t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
-            } else {
-                "$cleanUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
-            }
-            $null = Invoke-SafeWebRequest -Uri $fetchUrl -OutFile $stagedScript -TimeoutSec 15
-        }
-
-        if ((Test-Path $stagedScript) -and ((Get-Item $stagedScript).Length -gt 1024)) {
-            # Strip UTF-8 BOM if present before validating & saving
-            $rawText = (Get-Content -Path $stagedScript -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
-            [System.IO.File]::WriteAllText($stagedScript, $rawText, (New-Object System.Text.UTF8Encoding($false)))
-
-            Test-PowerShellSyntax $stagedScript
-            $newHash = (Get-FileHash -Path $stagedScript -Algorithm SHA256).Hash
-            $oldHash = if (Test-Path $LocalScript) { (Get-FileHash -Path $LocalScript -Algorithm SHA256).Hash } else { "" }
-            if ($newHash -ne $oldHash) {
-                Move-Item -Path $stagedScript -Destination $LocalScript -Force
-                $scriptUpdated = $true
-                Write-Ok "Updated local manager script at $LocalScript"
-            } else {
-                Remove-Item -Path $stagedScript -Force -ErrorAction SilentlyContinue
-                if ($ForceRemoteRefresh) {
-                    Write-Info "Manager script is already up to date."
-                }
-            }
-        }
+        $staged = Join-Path $TempDir "install.local.staged.ps1"
+        Copy-Item -Path $resolvedSrc -Destination $staged -Force
+        return (Install-StagedManagerScript -StagedPath $staged -SourceLabel "local-file ($resolvedSrc)" -QuietIfUnchanged)
     } catch {
-        Write-Warn "Could not update local manager script from GitHub: $_"
+        Write-Warn "Could not sync local script to ${LocalScript}: $_"
+        return $false
     }
-    return $scriptUpdated
+}
+
+function Update-ManagerScript {
+    $cleanUrl = $ScriptUrl.Trim()
+    if (-not (Test-ValidHttpsUri $cleanUrl)) {
+        throw "Invalid -ScriptUrl '$cleanUrl'. Set -ScriptUrl to a valid https:// URL."
+    }
+
+    New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+    $staged = Join-Path $TempDir "install.remote.staged.ps1"
+    $spec = Resolve-GitHubScriptSpec $cleanUrl
+    $errors = @()
+
+    if ($spec.IsGitHub) {
+        $commitSha = ""
+        $targetRef = $spec.Ref
+
+        # Step 1: Resolve exact HEAD commit SHA via GitHub REST API (zero CDN staleness, no query strings needed)
+        try {
+            $commitApi = "https://api.github.com/repos/$($spec.Owner)/$($spec.Repo)/commits/$($spec.Ref)"
+            $commitObj = Invoke-SafeRestMethod -Uri $commitApi -TimeoutSec 12
+            if ($commitObj -and $commitObj.sha -and ($commitObj.sha -match '^[0-9a-fA-F]{40}$')) {
+                $commitSha = $commitObj.sha.ToLowerInvariant()
+                $targetRef = $commitSha
+            }
+        } catch {
+            $errors += "GitHub commits API: $_"
+        }
+
+        # Step 2: Try commit-pinned raw.githubusercontent.com (immutable URL, zero query params)
+        $rawPinnedUrl = "https://raw.githubusercontent.com/$($spec.Owner)/$($spec.Repo)/$targetRef/$($spec.Path)"
+        try {
+            $null = Invoke-SafeWebRequest -Uri $rawPinnedUrl -OutFile $staged -TimeoutSec 15
+            return (Install-StagedManagerScript -StagedPath $staged -CommitSha $commitSha -SourceLabel "raw.githubusercontent.com")
+        } catch {
+            $errors += "raw.githubusercontent.com: $_"
+            if (Test-Path $staged) { Remove-Item $staged -Force -ErrorAction SilentlyContinue }
+        }
+
+        # Step 3: Fallback to github.com/raw/<ref>/<path>
+        $ghWebRawUrl = "https://github.com/$($spec.Owner)/$($spec.Repo)/raw/$targetRef/$($spec.Path)"
+        try {
+            $null = Invoke-SafeWebRequest -Uri $ghWebRawUrl -OutFile $staged -TimeoutSec 15
+            return (Install-StagedManagerScript -StagedPath $staged -CommitSha $commitSha -SourceLabel "github.com/raw")
+        } catch {
+            $errors += "github.com/raw: $_"
+            if (Test-Path $staged) { Remove-Item $staged -Force -ErrorAction SilentlyContinue }
+        }
+
+        # Step 4: Fallback to GitHub Contents API Base64 payload (works even when only api.github.com is reachable)
+        try {
+            $contentsApi = "https://api.github.com/repos/$($spec.Owner)/$($spec.Repo)/contents/$($spec.Path)"
+            $contentObj = Invoke-SafeRestMethod -Uri $contentsApi -TimeoutSec 15
+            if ($contentObj -and $contentObj.content -and ($contentObj.encoding -eq "base64")) {
+                $b64Clean = ($contentObj.content -replace '\s+', '')
+                $bytes = [Convert]::FromBase64String($b64Clean)
+                [System.IO.File]::WriteAllBytes($staged, $bytes)
+                return (Install-StagedManagerScript -StagedPath $staged -CommitSha $commitSha -SourceLabel "api.github.com/contents")
+            }
+            throw "Unexpected payload from GitHub Contents API."
+        } catch {
+            $errors += "api.github.com/contents: $_"
+            if (Test-Path $staged) { Remove-Item $staged -Force -ErrorAction SilentlyContinue }
+        }
+
+        throw "All GitHub script update sources failed:`n  - $($errors -join "`n  - ")"
+    } else {
+        # Custom non-GitHub HTTPS -ScriptUrl
+        $noCacheHeaders = @{
+            "User-Agent"    = "sing-box-installer"
+            "Cache-Control" = "no-cache"
+        }
+        $null = Invoke-SafeWebRequest -Uri $cleanUrl -OutFile $staged -Headers $noCacheHeaders -TimeoutSec 15
+        return (Install-StagedManagerScript -StagedPath $staged -SourceLabel $cleanUrl)
+    }
+}
+
+function Restart-ManagerScript {
+    if (-not (Test-Path $LocalScript)) { return }
+    Write-Info "Reloading updated manager script ($LocalScript)..."
+    Start-Sleep -Milliseconds 600
+
+    $defaultInstallDir  = "$env:ProgramFiles\sing-box"
+    $defaultServiceName = "sing-box"
+    $defaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
+
+    $reloadArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$LocalScript`"")
+    if ($PreRelease)                            { $reloadArgs += "-PreRelease" }
+    if ($InstallDir -ne $defaultInstallDir)     { $reloadArgs += @("-InstallDir", "`"$InstallDir`"") }
+    if ($ServiceName -ne $defaultServiceName)   { $reloadArgs += @("-ServiceName", "`"$ServiceName`"") }
+    if ($ScriptUrl -ne $defaultScriptUrl)       { $reloadArgs += @("-ScriptUrl", "`"$ScriptUrl`"") }
+
+    & powershell.exe @reloadArgs
 }
 
 function Get-SingBoxRelease([string]$Channel, [string]$Arch) {
@@ -788,20 +997,24 @@ function Invoke-ConfigRefresh {
 function Invoke-RollbackInteractive([string]$TargetMode = "") {
     $hasCfgBak = Test-Path $BackupConfig
     $hasExeBak = Test-Path $BackupExe
+    $hasScrBak = Test-Path $BackupScript
 
-    if (-not $hasCfgBak -and -not $hasExeBak) {
-        throw "No backup files found ($BackupConfig or $BackupExe)."
+    if (-not $hasCfgBak -and -not $hasExeBak -and -not $hasScrBak) {
+        throw "No backup files found ($BackupConfig, $BackupExe, or $BackupScript)."
     }
 
     if ($TargetMode -eq "auto") {
         if ($hasCfgBak -and $hasExeBak) { $TargetMode = "both" }
         elseif ($hasCfgBak)            { $TargetMode = "config" }
-        else                           { $TargetMode = "core" }
+        elseif ($hasExeBak)            { $TargetMode = "core" }
+        else                           { $TargetMode = "script" }
     }
 
     if (-not $TargetMode) {
-        $curVer = Get-InstalledSingBoxVersion
-        $bakVer = if ($hasExeBak) { Get-SingBoxBinaryVersion $BackupExe } else { $null }
+        $curVer    = Get-InstalledSingBoxVersion
+        $bakVer    = if ($hasExeBak) { Get-SingBoxBinaryVersion $BackupExe } else { $null }
+        $curScrVer = if (Test-Path $LocalScript) { Get-ScriptVersionFromFile $LocalScript } else { $ScriptVersion }
+        $bakScrVer = if ($hasScrBak) { Get-ScriptVersionFromFile $BackupScript } else { $null }
         Write-Host ""
         Write-Host "Available Backups for Rollback:" -ForegroundColor Cyan
         if ($hasCfgBak) {
@@ -813,17 +1026,38 @@ function Invoke-RollbackInteractive([string]$TargetMode = "") {
             $curLabel = if ($curVer) { "v$curVer" } else { "unknown" }
             Write-Host "  [2] Restore previous sing-box.exe ($bakLabel, current: $curLabel)"
         }
+        if ($hasScrBak) {
+            $bakScrLabel = if ($bakScrVer) { "v$bakScrVer" } else { "unknown" }
+            Write-Host "  [3] Restore previous install.ps1 ($bakScrLabel, current: v$curScrVer)"
+        }
         if ($hasCfgBak -and $hasExeBak) {
-            Write-Host "  [3] Restore BOTH config.json and sing-box.exe"
+            Write-Host "  [4] Restore BOTH config.json and sing-box.exe"
         }
         Write-Host "  [0] Cancel"
         $sel = Read-Host "Choose rollback target"
         switch ($sel) {
             "1" { $TargetMode = "config" }
             "2" { $TargetMode = "core" }
-            "3" { $TargetMode = "both" }
+            "3" { $TargetMode = "script" }
+            "4" { $TargetMode = "both" }
             default { Write-Info "Rollback cancelled."; return }
         }
+    }
+
+    if ($TargetMode -eq "script") {
+        if (-not $hasScrBak) { throw "No manager script backup found at $BackupScript." }
+        Test-PowerShellSyntax $BackupScript
+        $tempScrSwap = Join-Path $TempDir "install.swap.ps1"
+        New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+        if (Test-Path $LocalScript) { Copy-Item $LocalScript $tempScrSwap -Force }
+        Copy-Item -Path $BackupScript -Destination $LocalScript -Force
+        if (Test-Path $tempScrSwap) { Move-Item $tempScrSwap $BackupScript -Force }
+        Protect-SensitiveFile $BackupScript
+        $restoredScrVer = Get-ScriptVersionFromFile $LocalScript
+        $restoredHash   = (Get-FileHash -Path $LocalScript -Algorithm SHA256).Hash
+        Save-ScriptMetadata -Version $restoredScrVer -Sha256 $restoredHash -Source "rollback"
+        Write-Ok "Swapped install.ps1 with backup (now v$restoredScrVer)."
+        return "script-reloaded"
     }
 
     if ($TargetMode -in @("config", "both")) {
@@ -856,6 +1090,7 @@ function Invoke-RollbackInteractive([string]$TargetMode = "") {
         Stop-RunnerCleanly
         Start-And-VerifyRunner
     }
+    return ""
 }
 
 function Show-LogView([string]$Mode = "") {
@@ -987,7 +1222,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             }
 
             Register-SingBoxTask
-            $null = Save-SelfForCli
+            $null = Sync-LocalScriptToInstallDir
 
             if (Test-Path $TargetConfig) {
                 Protect-SensitiveFile $TargetConfig
@@ -998,16 +1233,38 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             }
         }
 
-        "update" {
+        "update-script" {
+            return (Update-ManagerScript)
+        }
+
+        "update-core" {
             if (-not (Test-Path $ExePath)) { throw "sing-box is not installed in $InstallDir." }
-            $scriptRefreshed = Save-SelfForCli -ForceRemoteRefresh
             $channel = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
             $updated = Install-SingBoxBinary -SkipIfLatest -Channel $channel
-            if ($updated) {
-                if (Test-Path $TargetConfig) {
+            if ($updated -and (Test-Path $TargetConfig)) {
+                Test-SingBoxConfigFile $TargetConfig
+                Start-And-VerifyRunner
+            }
+            return $false
+        }
+
+        "update" {
+            $scriptRefreshed = $false
+            try {
+                $scriptRefreshed = Update-ManagerScript
+            } catch {
+                Write-Warn "Manager script update check failed: $_"
+            }
+
+            if (Test-Path $ExePath) {
+                $channel = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
+                $updated = Install-SingBoxBinary -SkipIfLatest -Channel $channel
+                if ($updated -and (Test-Path $TargetConfig)) {
                     Test-SingBoxConfigFile $TargetConfig
                     Start-And-VerifyRunner
                 }
+            } else {
+                Write-Warn "sing-box core is not installed in $InstallDir yet; skipped core update."
             }
             return $scriptRefreshed
         }
@@ -1093,8 +1350,11 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 $autoUpd = if ($updTask) { "Enabled (Sundays 04:00)" } else { "Disabled" }
                 $autoRst = if ($rstTask) { "Enabled (Every 6 hours)" } else { "Disabled" }
                 $color = if ($state -eq "Running") { "Green" } else { "Yellow" }
+                $sMeta = Get-ScriptMetadata
+                $sCommitNote = if ($sMeta.commitSha) { " | commit $($sMeta.commitSha.Substring(0, [Math]::Min(7, $sMeta.commitSha.Length)))" } else { "" }
                 Write-Host "  Task         : $ServiceName [$state] (Native Scheduled Task)" -ForegroundColor $color
                 Write-Host "  Core         : $verLabel ($chan)"
+                Write-Host "  Script       : v$($sMeta.version)$sCommitNote ($($sMeta.source))"
                 Write-Host "  Auto-Update  : $autoUpd"
                 Write-Host "  Auto-Restart : $autoRst"
                 Write-Host "  Config       : $TargetConfig"
@@ -1136,8 +1396,8 @@ try {
         $chan = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
         $null = Invoke-Action -SelectedAction $Action -SelectedConfig $ConfigPath -SelectedChannel $chan
     } else {
-        # Self-heal CLI wrapper & local script whenever interactive menu starts
-        $null = Save-SelfForCli
+        # Sync local script & CLI wrapper when launched from a cloned repo / Downloads folder
+        $null = Sync-LocalScriptToInstallDir
 
         while ($true) {
             try {
@@ -1145,7 +1405,8 @@ try {
                 $statusLabel = Get-RunnerState
                 $ver = Get-InstalledSingBoxVersion
                 $chan = Get-ReleaseChannel
-                $verSuffix = if ($ver) { " | Core: v$ver ($chan)" } else { " | Channel: $chan" }
+                $sMeta = Get-ScriptMetadata
+                $verSuffix = if ($ver) { " | Core: v$ver ($chan) | Script: v$($sMeta.version)" } else { " | Channel: $chan | Script: v$($sMeta.version)" }
                 $updTask = Get-ScheduledTask -TaskName $UpdateTaskName -ErrorAction SilentlyContinue
                 $autoLabel = if ($updTask) { "ON" } else { "OFF" }
                 $rstTask = Get-ScheduledTask -TaskName $RestartTaskName -ErrorAction SilentlyContinue
@@ -1157,7 +1418,7 @@ try {
                 Write-Host "   Status: $statusLabel$verSuffix" -ForegroundColor White
                 Write-Host "==========================================================" -ForegroundColor Cyan
                 Write-Host "  [1] Install / Reconfigure Background Task"
-                Write-Host "  [2] Update sing-box Core ($chan) & Manager Script"
+                Write-Host "  [2] Update Manager Script & sing-box Core ($chan)"
                 Write-Host "  [3] Switch Release Channel [Stable <-> Pre-Release]"
                 Write-Host "  [4] Validate Config & Restart Task"
                 Write-Host "  [5] Start / Stop Task"
@@ -1167,7 +1428,7 @@ try {
                 } else {
                     Write-Host "  [7] Refresh Config from Saved URL (none)" -ForegroundColor DarkGray
                 }
-                Write-Host "  [8] Rollback Previous Config / Core Backup"
+                Write-Host "  [8] Rollback Previous Config / Core / Script Backup"
                 Write-Host "  [9] Test Proxy Connectivity & Exit IP"
                 Write-Host " [10] Show Status & Details"
                 Write-Host " [11] View Logs (Recent / Errors / Live Tail)"
@@ -1185,11 +1446,20 @@ try {
                         $null = Invoke-Action -SelectedAction "install" -SelectedConfig $cfg -SelectedChannel $selectedChan
                     }
                     "2" {
-                        $reloaded = Invoke-Action -SelectedAction "update" -SelectedConfig ""
-                        if ($reloaded -and (Test-Path $LocalScript)) {
-                            Write-Info "Hot-reloading updated manager script..."
-                            Start-Sleep -Milliseconds 700
-                            & $LocalScript
+                        Write-Host ""
+                        Write-Host "Update Target:" -ForegroundColor Cyan
+                        Write-Host "  [1] Both Manager Script & sing-box Core [Default]"
+                        Write-Host "  [2] Manager Script Only (from GitHub)"
+                        Write-Host "  [3] sing-box Core Only ($chan)"
+                        $updSel = Read-Host "Choose target [Press Enter for: 1]"
+                        $reloaded = $false
+                        switch ($updSel.Trim()) {
+                            "2" { $reloaded = Invoke-Action -SelectedAction "update-script" -SelectedConfig "" }
+                            "3" { $reloaded = Invoke-Action -SelectedAction "update-core" -SelectedConfig "" }
+                            default { $reloaded = Invoke-Action -SelectedAction "update" -SelectedConfig "" }
+                        }
+                        if ($reloaded) {
+                            Restart-ManagerScript
                             return
                         }
                     }
@@ -1203,7 +1473,13 @@ try {
                     }
                     "6" { $null = Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
                     "7" { Invoke-ConfigRefresh }
-                    "8" { Invoke-RollbackInteractive }
+                    "8" {
+                        $rbResult = Invoke-RollbackInteractive
+                        if ($rbResult -eq "script-reloaded") {
+                            Restart-ManagerScript
+                            return
+                        }
+                    }
                     "9" { Test-ProxyConnectivity }
                     "10" { $null = Invoke-Action -SelectedAction "status" -SelectedConfig "" }
                     "11" { Show-LogView }
