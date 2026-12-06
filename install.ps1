@@ -13,7 +13,7 @@
 
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("", "install", "import-url", "import-vless", "add-bypass", "remove-bypass", "list-bypass", "update", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
+    [ValidateSet("", "install", "init-template", "import-url", "import-vless", "add-bypass", "remove-bypass", "list-bypass", "update", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
     [string]$Action = "",
 
     [Parameter(Mandatory = $false)]
@@ -1575,44 +1575,13 @@ function Expand-ShareLinkPayload([string]$RawInput) {
     return @($lines)
 }
 
-function New-SingBoxConfigFromShareInput([string]$RawInput) {
-    $lines = Expand-ShareLinkPayload $RawInput
-    if (-not $lines -or $lines.Count -eq 0) {
-        throw "No proxy share links found in input."
-    }
-
-    $usedTags = New-Object 'System.Collections.Generic.HashSet[string]'
-    $parsedList = @()
-    $idx = 0
-    foreach ($line in $lines) {
-        if ($line -match $script:SupportedSchemesRegex) {
-            $parsedList += ConvertFrom-ShareLink -RawLink $line -Index $idx -UsedTags $usedTags
-            $idx++
-        } else {
-            Write-Warn "Skipping unsupported line: $($line.Substring(0, [Math]::Min(48, $line.Length)))..."
-        }
-    }
-
-    if ($parsedList.Count -eq 0) {
-        throw "No valid proxy share links could be parsed."
-    }
-
-    # Protect proxy server hostnames via direct_dns so outbound connection never loops
-    $protectDomains = @(
-        $parsedList |
-            ForEach-Object { $_.Host } |
-            Where-Object { $_ -and ($_ -notmatch "^\d{1,3}(\.\d{1,3}){3}$") -and ($_ -notmatch ":") } |
-            Select-Object -Unique
+function New-HardenedBaseConfigObject {
+    param(
+        [string[]]$ProtectDomains = @(),
+        [switch]$EchViaDns
     )
 
-    $echViaDns = $false
-    foreach ($p in $parsedList) {
-        if ($p.Item.tls -and $p.Item.tls.ech -and (-not $p.Item.tls.ech.config)) {
-            $echViaDns = $true
-        }
-    }
-
-    # --- DNS Template (hardened config.json: hosts_dns + local + DoH remote_dns) ---
+    # --- DNS Template (from template config.json: bootstrap_dns, remote_dns, direct_dns, hosts_dns) ---
     $dnsServers = @(
         [ordered]@{
             type = "local"
@@ -1657,10 +1626,10 @@ function New-SingBoxConfigFromShareInput([string]$RawInput) {
         server       = "hosts_dns"
         preferred_by = "hosts_dns"
     })
-    if ($protectDomains.Count -gt 0) {
+    if ($ProtectDomains -and $ProtectDomains.Count -gt 0) {
         $null = $dnsRulesList.Add([ordered]@{
             server = "direct_dns"
-            domain = $protectDomains
+            domain = @($ProtectDomains)
         })
     }
     $null = $dnsRulesList.Add([ordered]@{
@@ -1671,7 +1640,7 @@ function New-SingBoxConfigFromShareInput([string]$RawInput) {
         server     = "direct_dns"
         clash_mode = "Direct"
     })
-    if (-not $echViaDns) {
+    if (-not $EchViaDns) {
         $null = $dnsRulesList.Add([ordered]@{
             action     = "predefined"
             rcode      = "NOERROR"
@@ -1692,7 +1661,7 @@ function New-SingBoxConfigFromShareInput([string]$RawInput) {
         process_name = @("FL64.exe", "FL64 (scaled).exe", "Kontakt.exe")
     })
 
-    # --- Inbounds (Tightened: TUN-only, no unauthenticated local proxy port exposed) ---
+    # --- Inbounds (from template config.json: TUN-only, strict_route, mtu 9000) ---
     $inbounds = @(
         [ordered]@{
             type                     = "tun"
@@ -1706,51 +1675,7 @@ function New-SingBoxConfigFromShareInput([string]$RawInput) {
         }
     )
 
-    # --- Outbounds & Endpoints ---
-    $outbounds = @()
-    $endpoints = @()
-
-    if ($parsedList.Count -eq 1) {
-        $single = $parsedList[0]
-        $single.Item["tag"] = "proxy"
-        if ($single.Kind -eq "endpoint") {
-            $endpoints += $single.Item
-        } else {
-            $outbounds += $single.Item
-        }
-    } else {
-        $nodeTags = @($parsedList | ForEach-Object { $_.Tag })
-        $outbounds += [ordered]@{
-            type                        = "selector"
-            tag                         = "proxy"
-            outbounds                   = @("proxy-auto") + $nodeTags
-            default                     = "proxy-auto"
-            interrupt_exist_connections = $false
-        }
-        $outbounds += [ordered]@{
-            type                        = "urltest"
-            tag                         = "proxy-auto"
-            outbounds                   = $nodeTags
-            url                         = "https://www.gstatic.com/generate_204"
-            interval                    = "3m"
-            tolerance                   = 50
-            interrupt_exist_connections = $false
-        }
-        foreach ($p in $parsedList) {
-            if ($p.Kind -eq "endpoint") {
-                $endpoints += $p.Item
-            } else {
-                $outbounds += $p.Item
-            }
-        }
-    }
-
-    $outbounds += [ordered]@{
-        type = "direct"
-        tag  = "direct"
-    }
-
-    # --- Route Rules (Hardened: Drop mDNS/NetBIOS, Drop Multicast, TUN Self-Loop Drop, Reject QUIC/IPv6 Leak, Direct Bypass) ---
+    # --- Route Rules (from template config.json) ---
     $routeRulesList = New-Object System.Collections.ArrayList
     $null = $routeRulesList.Add([ordered]@{
         network = @("udp")
@@ -1835,15 +1760,118 @@ function New-SingBoxConfigFromShareInput([string]$RawInput) {
         final                   = "proxy"
     }
 
-    $config = [ordered]@{
+    return [ordered]@{
         log          = [ordered]@{ level = "warn"; timestamp = $true }
         dns          = $dns
         inbounds     = $inbounds
-        outbounds    = $outbounds
-        endpoints    = $endpoints
+        outbounds    = @()
+        endpoints    = @()
         route        = $route
         experimental = [ordered]@{}
     }
+}
+
+function New-DefaultTemplateConfigJson {
+    $config = New-HardenedBaseConfigObject
+    # Placeholder 'proxy' outbound (direct) so schema validation passes out of the box until share link(s) are imported
+    $config["outbounds"] = @(
+        [ordered]@{
+            type = "direct"
+            tag  = "proxy"
+        },
+        [ordered]@{
+            type = "direct"
+            tag  = "direct"
+        }
+    )
+    return ($config | ConvertTo-Json -Depth 12)
+}
+
+function New-SingBoxConfigFromShareInput([string]$RawInput) {
+    $lines = Expand-ShareLinkPayload $RawInput
+    if (-not $lines -or $lines.Count -eq 0) {
+        throw "No proxy share links found in input."
+    }
+
+    $usedTags = New-Object 'System.Collections.Generic.HashSet[string]'
+    $parsedList = @()
+    $idx = 0
+    foreach ($line in $lines) {
+        if ($line -match $script:SupportedSchemesRegex) {
+            $parsedList += ConvertFrom-ShareLink -RawLink $line -Index $idx -UsedTags $usedTags
+            $idx++
+        } else {
+            Write-Warn "Skipping unsupported line: $($line.Substring(0, [Math]::Min(48, $line.Length)))..."
+        }
+    }
+
+    if ($parsedList.Count -eq 0) {
+        throw "No valid proxy share links could be parsed."
+    }
+
+    # Protect proxy server hostnames via direct_dns so outbound connection never loops
+    $protectDomains = @(
+        $parsedList |
+            ForEach-Object { $_.Host } |
+            Where-Object { $_ -and ($_ -notmatch "^\d{1,3}(\.\d{1,3}){3}$") -and ($_ -notmatch ":") } |
+            Select-Object -Unique
+    )
+
+    $echViaDns = $false
+    foreach ($p in $parsedList) {
+        if ($p.Item.tls -and $p.Item.tls.ech -and (-not $p.Item.tls.ech.config)) {
+            $echViaDns = $true
+        }
+    }
+
+    $config = New-HardenedBaseConfigObject -ProtectDomains $protectDomains -EchViaDns:$echViaDns
+
+    # --- Outbounds & Endpoints ---
+    $outbounds = @()
+    $endpoints = @()
+
+    if ($parsedList.Count -eq 1) {
+        $single = $parsedList[0]
+        $single.Item["tag"] = "proxy"
+        if ($single.Kind -eq "endpoint") {
+            $endpoints += $single.Item
+        } else {
+            $outbounds += $single.Item
+        }
+    } else {
+        $nodeTags = @($parsedList | ForEach-Object { $_.Tag })
+        $outbounds += [ordered]@{
+            type                        = "selector"
+            tag                         = "proxy"
+            outbounds                   = @("proxy-auto") + $nodeTags
+            default                     = "proxy-auto"
+            interrupt_exist_connections = $false
+        }
+        $outbounds += [ordered]@{
+            type                        = "urltest"
+            tag                         = "proxy-auto"
+            outbounds                   = $nodeTags
+            url                         = "https://www.gstatic.com/generate_204"
+            interval                    = "3m"
+            tolerance                   = 50
+            interrupt_exist_connections = $false
+        }
+        foreach ($p in $parsedList) {
+            if ($p.Kind -eq "endpoint") {
+                $endpoints += $p.Item
+            } else {
+                $outbounds += $p.Item
+            }
+        }
+    }
+
+    $outbounds += [ordered]@{
+        type = "direct"
+        tag  = "direct"
+    }
+
+    $config["outbounds"] = $outbounds
+    $config["endpoints"] = $endpoints
 
     $protoSummary = ($parsedList | ForEach-Object { $_.Item.type } | Group-Object | ForEach-Object { "$($_.Count)x $($_.Name)" }) -join ", "
     Write-Ok "Built hardened sing-box configuration from $($parsedList.Count) node(s) ($protoSummary)."
@@ -2409,7 +2437,7 @@ function Resolve-ConfigInteractive([string]$ProvidedPath) {
         if ([string]::IsNullOrWhiteSpace($inputPath)) { return $detected }
         return $inputPath.Trim('"')
     } else {
-        $inputPath = Read-Host "Enter config.json path, HTTPS URL, or proxy share link (leave blank for binaries only)"
+        $inputPath = Read-Host "Enter config.json path, HTTPS URL, or proxy share link (leave blank for built-in template)"
         return $inputPath.Trim('"')
     }
 }
@@ -2479,6 +2507,12 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             $effectiveSource = if ($ShareUrl) { $ShareUrl } else { $SelectedConfig }
             if ($effectiveSource) {
                 Stage-And-InstallConfig $effectiveSource
+            } elseif (-not (Test-Path $TargetConfig)) {
+                Write-Info "No config or share link supplied; generating built-in hardened template config.json..."
+                $tplJson = New-DefaultTemplateConfigJson
+                Set-Content -Path $TargetConfig -Value $tplJson -Encoding UTF8
+                Protect-SensitiveFile $TargetConfig
+                Write-Ok "Installed built-in hardened template config.json to $TargetConfig (import a share link anytime via [7] or -Action import-url)."
             }
 
             Register-SingBoxTask
@@ -2488,8 +2522,32 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 Protect-SensitiveFile $TargetConfig
                 Test-SingBoxConfigFile $TargetConfig
                 Start-And-VerifyRunner
-            } else {
-                Write-Warn "No config.json supplied. Place it at $TargetConfig or import a share link."
+            }
+        }
+
+        "init-template" {
+            New-Item -ItemType Directory -Path $InstallDir, $LogDir -Force | Out-Null
+            if (($BypassDomains -and $BypassDomains.Count -gt 0) -or ($BypassApps -and $BypassApps.Count -gt 0)) {
+                Update-BypassEntries -AddDomains $BypassDomains -AddApps $BypassApps
+            }
+            New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+            $stagedTpl = Join-Path $TempDir "config.template.json"
+            Set-Content -Path $stagedTpl -Value (New-DefaultTemplateConfigJson) -Encoding UTF8
+            if (Test-Path $ExePath) {
+                Test-SingBoxConfigFile $stagedTpl
+            }
+            if (Test-Path $TargetConfig) {
+                Copy-Item -Path $TargetConfig -Destination $BackupConfig -Force
+                Protect-SensitiveFile $BackupConfig
+                Write-Info "Backed up previous config to $BackupConfig"
+            }
+            Move-Item -Path $stagedTpl -Destination $TargetConfig -Force
+            Protect-SensitiveFile $TargetConfig
+            Set-SavedConfigSourceUrl ""
+            Write-Ok "Generated built-in hardened template config.json at $TargetConfig."
+            if ((Get-RunnerState) -eq "Running") {
+                Stop-RunnerCleanly
+                Start-And-VerifyRunner
             }
         }
 
