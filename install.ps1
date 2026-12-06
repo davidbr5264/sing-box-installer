@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Interactive & unattended Windows background runner for sing-box (Native Scheduled Task + built-in multi-protocol url2singbox importer + Proxy Bypass manager).
 .USAGE
@@ -1494,7 +1494,7 @@ function ConvertFrom-GenericProxyLink([string]$RawLink, [int]$Index, [System.Col
         throw "Invalid generic proxy URI at item #$($Index + 1)."
     }
     $scheme = $Matches[1].ToLowerInvariant()
-    $prefix = "$scheme://"
+    $prefix = "${scheme}://"
     $parts = Split-ShareUri -RawUri $RawLink -SchemePrefix $prefix
     $auth = Parse-AuthorityHostPort $parts.AuthorityAndPath
     if (-not $auth) {
