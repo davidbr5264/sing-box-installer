@@ -45,8 +45,9 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-if ($ScriptUrl -notmatch "^https://") {
-    throw "Security error: -ScriptUrl must use HTTPS."
+$parsedScriptUri = $null
+if (-not [Uri]::TryCreate($ScriptUrl.Trim(), [UriKind]::Absolute, [ref]$parsedScriptUri) -or $parsedScriptUri.Scheme -ne "https" -or [string]::IsNullOrWhiteSpace($parsedScriptUri.Host)) {
+    throw "Security error: -ScriptUrl '$ScriptUrl' must be a valid absolute HTTPS URL."
 }
 
 # --- Auto-Elevate to Administrator (EncodedCommand-safe) ---
@@ -262,10 +263,15 @@ function Save-SelfForCli {
         if ((-not $ForceRemoteRefresh) -and $PSCommandPath -and (Test-Path $PSCommandPath) -and ($PSCommandPath -ne $LocalScript)) {
             Copy-Item -Path $PSCommandPath -Destination $stagedScript -Force
         } else {
-            $fetchUrl = if ($ScriptUrl -match "\?") {
-                "$ScriptUrl&t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+            $cleanUrl = $ScriptUrl.Trim()
+            $parsedUri = $null
+            if (-not [Uri]::TryCreate($cleanUrl, [UriKind]::Absolute, [ref]$parsedUri) -or $parsedUri.Scheme -ne "https" -or [string]::IsNullOrWhiteSpace($parsedUri.Host)) {
+                throw "Invalid -ScriptUrl '$cleanUrl'. Set `$ScriptUrl to a valid https://raw.githubusercontent.com/.../install.ps1 URL."
+            }
+            $fetchUrl = if ($cleanUrl -match "\?") {
+                "$cleanUrl&t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
             } else {
-                "$ScriptUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+                "$cleanUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
             }
             Invoke-WebRequest -Uri $fetchUrl -OutFile $stagedScript -UseBasicParsing
         }
