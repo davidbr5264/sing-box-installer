@@ -132,19 +132,33 @@ function Invoke-CurlFallback {
     }
 
     $targetFile = if ($OutFile) { $OutFile } else { Join-Path $env:TEMP ("singbox-curl-" + [System.IO.Path]::GetRandomFileName()) }
-    $headerArgs = @()
+    $curlCfgFile = Join-Path $env:TEMP ("singbox-curlcfg-" + [System.IO.Path]::GetRandomFileName())
+
+    # Use curl -K config file so PowerShell 5.1 never splits URLs on '=' or '?'
+    $escUri = $Uri.Replace("\", "\\").Replace('"', '\"')
+    $escOut = $targetFile.Replace("\", "\\").Replace('"', '\"')
+    $cfgLines = @(
+        "url = `"$escUri`""
+        "output = `"$escOut`""
+        "connect-timeout = 10"
+        "max-time = $TimeoutSec"
+    )
     foreach ($k in $Headers.Keys) {
-        $headerArgs += @("-H", "${k}: $($Headers[$k])")
+        $escHdr = "${k}: $($Headers[$k])".Replace("\", "\\").Replace('"', '\"')
+        $cfgLines += "header = `"$escHdr`""
     }
+    [System.IO.File]::WriteAllLines($curlCfgFile, $cfgLines, (New-Object System.Text.UTF8Encoding($false)))
 
     try {
         # Try dual-stack first, then force IPv4 (-4) if IPv6 routing is broken on this network
+        $errOut = ""
+        $code = 1
         foreach ($ipFlag in @(@(), @("-4"))) {
-            $args = @("-fsSL", "--connect-timeout", "10", "--max-time", "$TimeoutSec") + $ipFlag + $headerArgs + @("-o", $targetFile, $Uri)
+            $curlArgs = @("-fsSL") + $ipFlag + @("-K", $curlCfgFile)
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
-                $errOut = & $curlCmd.Source @args 2>&1
+                $errOut = & $curlCmd.Source @curlArgs 2>&1
                 $code = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevEap
@@ -159,6 +173,9 @@ function Invoke-CurlFallback {
         }
         throw "curl.exe failed to download $Uri (exit code $code): $($errOut -join ' ')"
     } finally {
+        if (Test-Path $curlCfgFile) {
+            Remove-Item -Path $curlCfgFile -Force -ErrorAction SilentlyContinue
+        }
         if (-not $OutFile -and (Test-Path $targetFile)) {
             Remove-Item -Path $targetFile -Force -ErrorAction SilentlyContinue
         }
