@@ -31,17 +31,30 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-# Guard against malformed Windows WinINET / environment proxy strings (e.g. "http://", ":7890", "socks=...")
-# that cause .NET HttpWebRequest / Invoke-WebRequest to throw "Invalid URI: The hostname could not be parsed."
-try {
-    if ([System.Net.WebRequest]::DefaultWebProxy) {
-        $null = [System.Net.WebRequest]::DefaultWebProxy.GetProxy([Uri]"https://raw.githubusercontent.com")
+function Reset-DeadDefaultWebProxy {
+    try {
+        if ([System.Net.WebRequest]::DefaultWebProxy) {
+            $probeProxy = [System.Net.WebRequest]::DefaultWebProxy.GetProxy([Uri]"https://api.github.com")
+            if ($probeProxy -and ($probeProxy.Host -in @("127.0.0.1", "localhost", "::1")) -and ($probeProxy.Port -gt 0)) {
+                $tcp = New-Object System.Net.Sockets.TcpClient
+                $iar = $tcp.BeginConnect($probeProxy.Host, $probeProxy.Port, $null, $null)
+                $connected = $iar.AsyncWaitHandle.WaitOne(300, $false)
+                if (-not $connected -or -not $tcp.Connected) {
+                    $tcp.Close()
+                    [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
+                } else {
+                    $tcp.Close()
+                }
+            }
+        }
+    } catch {
+        [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
     }
-} catch {
-    [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
 }
+
+Reset-DeadDefaultWebProxy
 
 $parsedScriptUri = $null
 if (-not [Uri]::TryCreate($ScriptUrl.Trim(), [UriKind]::Absolute, [ref]$parsedScriptUri) -or $parsedScriptUri.Scheme -ne "https" -or [string]::IsNullOrWhiteSpace($parsedScriptUri.Host)) {
@@ -54,22 +67,33 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 )
 if (-not $isAdmin) {
     Write-Host "[INFO] Requesting Administrator privileges..." -ForegroundColor Yellow
+    $defaultInstallDir  = "$env:ProgramFiles\sing-box"
+    $defaultServiceName = "sing-box"
+    $defaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
+
     if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
         $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
-        if ($Action)     { $argList += " -Action `"$Action`"" }
-        if ($ConfigPath) { $argList += " -ConfigPath `"$ConfigPath`"" }
-        if ($PreRelease) { $argList += " -PreRelease" }
+        if ($Action)                                { $argList += " -Action `"$Action`"" }
+        if ($ConfigPath)                            { $argList += " -ConfigPath `"$ConfigPath`"" }
+        if ($PreRelease)                            { $argList += " -PreRelease" }
+        if ($InstallDir -ne $defaultInstallDir)     { $argList += " -InstallDir `"$InstallDir`"" }
+        if ($ServiceName -ne $defaultServiceName)   { $argList += " -ServiceName `"$ServiceName`"" }
+        if ($ScriptUrl -ne $defaultScriptUrl)       { $argList += " -ScriptUrl `"$ScriptUrl`"" }
         Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     } else {
         $escapedUrl = $ScriptUrl.Replace("'", "''")
-        $cmd = if ($Action -or $PreRelease -or $ConfigPath) {
-            $parts = @("& ([scriptblock]::Create((irm '$escapedUrl')))")
-            if ($Action)     { $parts += "-Action '$($Action.Replace("'", "''"))'" }
-            if ($ConfigPath) { $parts += "-ConfigPath '$($ConfigPath.Replace("'", "''"))'" }
-            if ($PreRelease) { $parts += "-PreRelease" }
+        $hasCustomParams = $Action -or $PreRelease -or $ConfigPath -or ($InstallDir -ne $defaultInstallDir) -or ($ServiceName -ne $defaultServiceName) -or ($ScriptUrl -ne $defaultScriptUrl)
+        $cmd = if ($hasCustomParams) {
+            $parts = @("& ([scriptblock]::Create((irm '$escapedUrl').TrimStart([char]0xFEFF)))")
+            if ($Action)                              { $parts += "-Action '$($Action.Replace("'", "''"))'" }
+            if ($ConfigPath)                          { $parts += "-ConfigPath '$($ConfigPath.Replace("'", "''"))'" }
+            if ($PreRelease)                          { $parts += "-PreRelease" }
+            if ($InstallDir -ne $defaultInstallDir)   { $parts += "-InstallDir '$($InstallDir.Replace("'", "''"))'" }
+            if ($ServiceName -ne $defaultServiceName) { $parts += "-ServiceName '$($ServiceName.Replace("'", "''"))'" }
+            if ($ScriptUrl -ne $defaultScriptUrl)     { $parts += "-ScriptUrl '$escapedUrl'" }
             $parts -join " "
         } else {
-            "irm '$escapedUrl' | iex"
+            "(irm '$escapedUrl').TrimStart([char]0xFEFF) | iex"
         }
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
         Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
@@ -94,6 +118,50 @@ $RestartTaskName  = "$ServiceName-auto-restart"
 function Write-Info([string]$msg) { Write-Host "[INFO]  $msg" -ForegroundColor Cyan }
 function Write-Ok([string]$msg)   { Write-Host "[OK]    $msg" -ForegroundColor Green }
 function Write-Warn([string]$msg) { Write-Host "[WARN]  $msg" -ForegroundColor Yellow }
+
+function Invoke-SafeWebRequest {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $false)][string]$OutFile = "",
+        [Parameter(Mandatory = $false)][hashtable]$Headers = @{ "User-Agent" = "sing-box-installer" },
+        [Parameter(Mandatory = $false)][int]$TimeoutSec = 20
+    )
+    Reset-DeadDefaultWebProxy
+    $params = @{
+        Uri             = $Uri
+        Headers         = $Headers
+        TimeoutSec      = $TimeoutSec
+        UseBasicParsing = $true
+    }
+    if ($OutFile) { $params["OutFile"] = $OutFile }
+    try {
+        return Invoke-WebRequest @params
+    } catch {
+        # Retry once bypassing any configured proxy if connection fails
+        [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
+        return Invoke-WebRequest @params
+    }
+}
+
+function Invoke-SafeRestMethod {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $false)][hashtable]$Headers = @{ "User-Agent" = "sing-box-installer" },
+        [Parameter(Mandatory = $false)][int]$TimeoutSec = 15
+    )
+    Reset-DeadDefaultWebProxy
+    $params = @{
+        Uri        = $Uri
+        Headers    = $Headers
+        TimeoutSec = $TimeoutSec
+    }
+    try {
+        return Invoke-RestMethod @params
+    } catch {
+        [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
+        return Invoke-RestMethod @params
+    }
+}
 
 function Get-CpuArch {
     switch ($env:PROCESSOR_ARCHITECTURE) {
@@ -205,7 +273,7 @@ if "%~1"=="" (
     if exist "%~dp0..\install.ps1" (
         powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\install.ps1"
     ) else (
-        powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm '$ScriptUrl' | iex"
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "(irm '$ScriptUrl').TrimStart([char]0xFEFF) | iex"
     )
 ) else (
     "%~dp0..\sing-box.exe" %*
@@ -248,8 +316,7 @@ function Save-SelfForCli {
             Copy-Item -Path $PSCommandPath -Destination $stagedScript -Force
         } else {
             $cleanUrl = $ScriptUrl.Trim()
-            $parsedUri = $null
-            if (-not [Uri]::TryCreate($cleanUrl, [UriKind]::Absolute, [ref]$parsedUri) -or $parsedUri.Scheme -ne "https" -or [string]::IsNullOrWhiteSpace($parsedUri.Host)) {
+            if (-not (Test-ValidHttpsUri $cleanUrl)) {
                 throw "Invalid -ScriptUrl '$cleanUrl'. Set `$ScriptUrl to a valid https://raw.githubusercontent.com/.../install.ps1 URL."
             }
             $fetchUrl = if ($cleanUrl -match "\?") {
@@ -257,10 +324,14 @@ function Save-SelfForCli {
             } else {
                 "$cleanUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
             }
-            Invoke-WebRequest -Uri $fetchUrl -OutFile $stagedScript -UseBasicParsing
+            $null = Invoke-SafeWebRequest -Uri $fetchUrl -OutFile $stagedScript -TimeoutSec 15
         }
 
         if ((Test-Path $stagedScript) -and ((Get-Item $stagedScript).Length -gt 1024)) {
+            # Strip UTF-8 BOM if present before validating & saving
+            $rawText = (Get-Content -Path $stagedScript -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+            [System.IO.File]::WriteAllText($stagedScript, $rawText, (New-Object System.Text.UTF8Encoding($false)))
+
             Test-PowerShellSyntax $stagedScript
             $newHash = (Get-FileHash -Path $stagedScript -Algorithm SHA256).Hash
             $oldHash = if (Test-Path $LocalScript) { (Get-FileHash -Path $LocalScript -Algorithm SHA256).Hash } else { "" }
@@ -281,15 +352,16 @@ function Save-SelfForCli {
     return $scriptUpdated
 }
 
-function Get-SingBoxRelease([string]$Channel) {
-    $headers = @{ "User-Agent" = "sing-box-installer" }
+function Get-SingBoxRelease([string]$Channel, [string]$Arch) {
     if ($Channel -eq "prerelease") {
-        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20" -Headers $headers
-        $target = $releases | Where-Object { -not $_.draft } | Select-Object -First 1
-        if (-not $target) { throw "No non-draft releases found in SagerNet/sing-box." }
+        $releases = Invoke-SafeRestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20"
+        $target = $releases | Where-Object {
+            (-not $_.draft) -and ($_.assets | Where-Object { $_.name -match "windows-$Arch\.zip$" })
+        } | Select-Object -First 1
+        if (-not $target) { throw "No non-draft releases with windows-$Arch assets found in SagerNet/sing-box." }
         return $target
     } else {
-        return Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers $headers
+        return Invoke-SafeRestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
     }
 }
 
@@ -305,7 +377,7 @@ function Verify-ReleaseSha256 {
         return
     }
     $shaFile = Join-Path $TempDir $shaAsset.name
-    Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaFile -UseBasicParsing
+    $null = Invoke-SafeWebRequest -Uri $shaAsset.browser_download_url -OutFile $shaFile -TimeoutSec 20
     $escapedName = [regex]::Escape($AssetName)
     $matchLine = Get-Content $shaFile | Where-Object { $_ -match "\b$escapedName\s*$" } | Select-Object -First 1
     if (-not $matchLine) {
@@ -329,7 +401,7 @@ function Install-SingBoxBinary {
     $label = if ($Channel -eq "prerelease") { "pre-release/latest" } else { "stable" }
     Write-Info "Checking latest sing-box $label release metadata ($arch)..."
 
-    $release = Get-SingBoxRelease -Channel $Channel
+    $release = Get-SingBoxRelease -Channel $Channel -Arch $arch
     $latestVer = $release.tag_name.TrimStart("v")
     $currentVer = Get-InstalledSingBoxVersion
 
@@ -345,7 +417,7 @@ function Install-SingBoxBinary {
     $zipFile = Join-Path $TempDir $asset.name
     $tagType = if ($release.prerelease) { "pre-release" } else { "stable" }
     Write-Info "Downloading $($asset.name) ($($release.tag_name) - $tagType)..."
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipFile -UseBasicParsing
+    $null = Invoke-SafeWebRequest -Uri $asset.browser_download_url -OutFile $zipFile -TimeoutSec 60
 
     Verify-ReleaseSha256 -Release $release -AssetName $asset.name -LocalZipPath $zipFile
 
@@ -375,7 +447,7 @@ function Test-SingBoxConfigFile([string]$PathToCheck) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $output = & $ExePath check -c $PathToCheck 2>&1
+        $output = & $ExePath check -c $PathToCheck -D $InstallDir 2>&1
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -416,14 +488,18 @@ function Stage-And-InstallConfig([string]$SourceInput) {
 
     if ($trimmedInput -match "(?i)^http://") {
         throw "Security error: Plaintext HTTP URLs are blocked. Use HTTPS or a local file path."
-    } elseif ($trimmedInput -match "(?i)^https://") {
+    } elseif (Test-ValidHttpsUri $trimmedInput) {
         Write-Info "Downloading config.json over HTTPS..."
-        Invoke-WebRequest -Uri $trimmedInput -OutFile $stagedConfig -UseBasicParsing
+        $null = Invoke-SafeWebRequest -Uri $trimmedInput -OutFile $stagedConfig -Headers @{ "User-Agent" = "sing-box" } -TimeoutSec 20
+        $firstSnippet = (Get-Content -Path $stagedConfig -TotalCount 5 -ErrorAction SilentlyContinue) -join "`n"
+        if ($firstSnippet -match "(?i)^\s*(<!DOCTYPE|<html)") {
+            throw "Remote URL returned an HTML webpage instead of a JSON config file."
+        }
         $isRemote = $true
     } elseif (Test-Path $trimmedInput) {
         Copy-Item -Path $trimmedInput -Destination $stagedConfig -Force
     } else {
-        throw "Config source not found (expected existing file path or https:// URL): $trimmedInput"
+        throw "Config source not found (expected existing file path or valid https:// URL): $trimmedInput"
     }
 
     # Validate before overwriting any existing working config.json
@@ -552,8 +628,13 @@ function Start-And-VerifyRunner {
     }
     Start-ScheduledTask -TaskName $ServiceName
 
-    Start-Sleep -Milliseconds 1500
-    $state = Get-RunnerState
+    # Poll up to 2.5s to accommodate Wintun/rule-set startup while catching immediate crashes
+    $state = "Stopped"
+    for ($i = 0; $i -lt 5; $i++) {
+        Start-Sleep -Milliseconds 500
+        $state = Get-RunnerState
+    }
+
     if ($state -ne "Running") {
         Write-Host "[ERROR] Task '$ServiceName' failed to stay running (Current state: $state)." -ForegroundColor Red
         if (Test-Path $LogFile) {
@@ -638,6 +719,12 @@ function Invoke-RollbackInteractive([string]$TargetMode = "") {
 
     if (-not $hasCfgBak -and -not $hasExeBak) {
         throw "No backup files found ($BackupConfig or $BackupExe)."
+    }
+
+    if ($TargetMode -eq "auto") {
+        if ($hasCfgBak -and $hasExeBak) { $TargetMode = "both" }
+        elseif ($hasCfgBak)            { $TargetMode = "config" }
+        else                           { $TargetMode = "core" }
     }
 
     if (-not $TargetMode) {
@@ -904,7 +991,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
         }
 
         "rollback" {
-            Invoke-RollbackInteractive -TargetMode "both"
+            Invoke-RollbackInteractive -TargetMode "auto"
         }
 
         "check-ip" {
