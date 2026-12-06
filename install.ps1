@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Interactive & unattended Windows background runner for sing-box (Native Scheduled Task + built-in multi-protocol url2singbox importer + Proxy Bypass manager).
 .USAGE
