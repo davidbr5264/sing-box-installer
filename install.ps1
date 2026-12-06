@@ -12,7 +12,7 @@
 
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("", "install", "update", "restart", "start", "stop", "status", "edit", "logs", "uninstall")]
+    [ValidateSet("", "install", "update", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
     [string]$Action = "",
 
     [Parameter(Mandatory = $false)]
@@ -67,16 +67,19 @@ if (-not $isAdmin) {
     return
 }
 
-$TempDir        = Join-Path $env:TEMP ("singbox-setup-" + [System.IO.Path]::GetRandomFileName())
-$LogDir         = Join-Path $InstallDir "logs"
-$LogFile        = Join-Path $LogDir "sing-box.log"
-$ExePath        = Join-Path $InstallDir "sing-box.exe"
-$LegacyNssmExe  = Join-Path $InstallDir "nssm.exe"
-$TargetConfig   = Join-Path $InstallDir "config.json"
-$BackupConfig   = Join-Path $InstallDir "config.json.bak"
-$LocalScript    = Join-Path $InstallDir "install.ps1"
-$ChannelFile    = Join-Path $InstallDir "channel.txt"
-$UpdateTaskName = "$ServiceName-auto-update"
+$TempDir          = Join-Path $env:TEMP ("singbox-setup-" + [System.IO.Path]::GetRandomFileName())
+$LogDir           = Join-Path $InstallDir "logs"
+$LogFile          = Join-Path $LogDir "sing-box.log"
+$ExePath          = Join-Path $InstallDir "sing-box.exe"
+$BackupExe        = Join-Path $InstallDir "sing-box.exe.bak"
+$LegacyNssmExe    = Join-Path $InstallDir "nssm.exe"
+$TargetConfig     = Join-Path $InstallDir "config.json"
+$BackupConfig     = Join-Path $InstallDir "config.json.bak"
+$ConfigSourceFile = Join-Path $InstallDir "config-source.txt"
+$LocalScript      = Join-Path $InstallDir "install.ps1"
+$ChannelFile      = Join-Path $InstallDir "channel.txt"
+$UpdateTaskName   = "$ServiceName-auto-update"
+$RestartTaskName  = "$ServiceName-auto-restart"
 
 function Write-Info([string]$msg) { Write-Host "[INFO]  $msg" -ForegroundColor Cyan }
 function Write-Ok([string]$msg)   { Write-Host "[OK]    $msg" -ForegroundColor Green }
@@ -110,15 +113,19 @@ function Test-PowerShellSyntax([string]$FilePath) {
     }
 }
 
-function Get-InstalledSingBoxVersion {
-    if (-not (Test-Path $ExePath)) { return $null }
+function Get-SingBoxBinaryVersion([string]$BinaryPath) {
+    if (-not (Test-Path $BinaryPath)) { return $null }
     try {
-        $firstLine = (& $ExePath version 2>$null | Select-Object -First 1)
+        $firstLine = (& $BinaryPath version 2>$null | Select-Object -First 1)
         if ($firstLine -match "version\s+([^\s]+)") {
             return $Matches[1].TrimStart("v")
         }
     } catch {}
     return $null
+}
+
+function Get-InstalledSingBoxVersion {
+    return Get-SingBoxBinaryVersion -BinaryPath $ExePath
 }
 
 function Get-ReleaseChannel {
@@ -140,6 +147,23 @@ function Set-ReleaseChannel([string]$Channel) {
     Set-Content -Path $ChannelFile -Value $Channel -Encoding ASCII -NoNewline
 }
 
+function Get-SavedConfigSourceUrl {
+    if (-not (Test-Path $ConfigSourceFile)) { return $null }
+    $url = (Get-Content $ConfigSourceFile -Raw -ErrorAction SilentlyContinue).Trim()
+    if ($url -match "^https://") { return $url }
+    return $null
+}
+
+function Set-SavedConfigSourceUrl([string]$Url) {
+    if ($Url -match "^https://") {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        Set-Content -Path $ConfigSourceFile -Value $Url -Encoding UTF8 -NoNewline
+        Protect-SensitiveFile $ConfigSourceFile
+    } elseif (Test-Path $ConfigSourceFile) {
+        Remove-Item -Path $ConfigSourceFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-RunnerState {
     $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
     if (-not $task) { return "Not Installed" }
@@ -152,6 +176,7 @@ function Get-RunnerState {
 
 function Save-SelfForCli {
     param([switch]$ForceRemoteRefresh)
+    $scriptUpdated = $false
     try {
         $stagedScript = Join-Path $TempDir "install.ps1.new"
         New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
@@ -169,7 +194,16 @@ function Save-SelfForCli {
 
         if ((Test-Path $stagedScript) -and ((Get-Item $stagedScript).Length -gt 1024)) {
             Test-PowerShellSyntax $stagedScript
-            Move-Item -Path $stagedScript -Destination $LocalScript -Force
+            $newHash = (Get-FileHash -Path $stagedScript -Algorithm SHA256).Hash
+            $oldHash = if (Test-Path $LocalScript) { (Get-FileHash -Path $LocalScript -Algorithm SHA256).Hash } else { "" }
+            if ($newHash -ne $oldHash) {
+                Move-Item -Path $stagedScript -Destination $LocalScript -Force
+                $scriptUpdated = $true
+                Write-Ok "Updated local manager script at $LocalScript"
+            } else {
+                Remove-Item -Path $stagedScript -Force -ErrorAction SilentlyContinue
+                Write-Info "Manager script is already up to date."
+            }
         }
 
         if (Test-Path $LocalScript) {
@@ -204,6 +238,7 @@ if "%~1"=="" (
     } catch {
         Write-Warn "Could not update local 'sing-box' CLI wrapper: $_"
     }
+    return $scriptUpdated
 }
 
 function Get-SingBoxRelease([string]$Channel) {
@@ -279,6 +314,13 @@ function Install-SingBoxBinary {
     $extractedExe = Get-ChildItem -Path $extractDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
     if (-not $extractedExe) { throw "sing-box.exe not found inside archive." }
 
+    # Stop running core before swapping binary & preserve previous binary for rollback
+    Stop-RunnerCleanly
+    if (Test-Path $ExePath) {
+        Copy-Item -Path $ExePath -Destination $BackupExe -Force
+        Write-Info "Backed up previous core binary to $BackupExe"
+    }
+
     Copy-Item -Path $extractedExe.FullName -Destination $ExePath -Force
     Set-ReleaseChannel $Channel
     Write-Ok "Installed sing-box $($release.tag_name) ($tagType) to $ExePath"
@@ -322,12 +364,14 @@ function Stage-And-InstallConfig([string]$SourceConfig) {
 
     New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
     $stagedConfig = Join-Path $TempDir "config.staged.json"
+    $isRemote = $false
 
     if ($SourceConfig -match "^http://") {
         throw "Security error: Plaintext HTTP URLs are blocked for config.json. Use HTTPS or a local file path."
     } elseif ($SourceConfig -match "^https://") {
         Write-Info "Downloading config.json over HTTPS..."
         Invoke-WebRequest -Uri $SourceConfig -OutFile $stagedConfig -UseBasicParsing
+        $isRemote = $true
     } elseif (Test-Path $SourceConfig) {
         Copy-Item -Path $SourceConfig -Destination $stagedConfig -Force
     } else {
@@ -344,6 +388,13 @@ function Stage-And-InstallConfig([string]$SourceConfig) {
     }
     Move-Item -Path $stagedConfig -Destination $TargetConfig -Force
     Protect-SensitiveFile $TargetConfig
+
+    if ($isRemote) {
+        Set-SavedConfigSourceUrl $SourceConfig
+    } elseif ($SourceConfig -ne $TargetConfig) {
+        Set-SavedConfigSourceUrl ""
+    }
+
     Write-Ok "Installed validated config.json to $TargetConfig (ACLs restricted to SYSTEM/Admins)."
 }
 
@@ -466,6 +517,170 @@ function Start-And-VerifyRunner {
     Write-Ok "Background task '$ServiceName' is verified Running. Type 'sing-box' anytime to manage."
 }
 
+function Test-ProxyConnectivity {
+    $state = Get-RunnerState
+    if ($state -ne "Running") {
+        Write-Warn "Task '$ServiceName' is currently '$state' (checking outbound connectivity anyway)..."
+    }
+    Write-Info "Testing outbound connectivity & exit IP..."
+
+    # Check if config defines a local HTTP/mixed inbound so we can also test explicitly via proxy if TUN is off
+    $localProxy = $null
+    try {
+        if (Test-Path $TargetConfig) {
+            $cfgObj = Get-Content $TargetConfig -Raw | ConvertFrom-Json -ErrorAction Stop
+            $inb = $cfgObj.inbounds | Where-Object { $_.type -in @("mixed", "http") -and $_.listen_port } | Select-Object -First 1
+            if ($inb) {
+                $listenHost = if ($inb.listen -and $inb.listen -notin @("0.0.0.0", "::", "[::]")) { $inb.listen } else { "127.0.0.1" }
+                $localProxy = "http://${listenHost}:$($inb.listen_port)"
+            }
+        }
+    } catch {}
+
+    $targets = @()
+    if ($localProxy) {
+        $targets += @{ Label = "Proxy Inbound ($localProxy)"; Proxy = $localProxy }
+    }
+    $targets += @{ Label = "System / TUN Route"; Proxy = $null }
+
+    foreach ($t in $targets) {
+        try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $reqParams = @{
+                Uri             = "https://1.1.1.1/cdn-cgi/trace"
+                TimeoutSec      = 8
+                UseBasicParsing = $true
+            }
+            if ($t.Proxy) { $reqParams["Proxy"] = $t.Proxy }
+            $resp = Invoke-WebRequest @reqParams
+            $sw.Stop()
+
+            $traceMap = @{}
+            foreach ($line in ($resp.Content -split "`n")) {
+                if ($line -match "^([^=]+)=(.+)$") {
+                    $traceMap[$Matches[1].Trim()] = $Matches[2].Trim()
+                }
+            }
+            $ip   = if ($traceMap["ip"])   { $traceMap["ip"] }   else { "unknown" }
+            $loc  = if ($traceMap["loc"])  { $traceMap["loc"] }  else { "unknown" }
+            $colo = if ($traceMap["colo"]) { $traceMap["colo"] } else { "unknown" }
+            $ms   = [math]::Round($sw.Elapsed.TotalMilliseconds)
+
+            Write-Ok "$($t.Label) -> Exit IP: $ip | Country: $loc | Edge: $colo | Latency: ${ms}ms"
+        } catch {
+            Write-Warn "$($t.Label) -> Check failed: $_"
+        }
+    }
+}
+
+function Invoke-ConfigRefresh {
+    $savedUrl = Get-SavedConfigSourceUrl
+    if (-not $savedUrl) {
+        throw "No remote HTTPS config URL saved. Install with an HTTPS URL first (or pass -ConfigPath 'https://...')."
+    }
+    Write-Info "Refreshing config from saved URL..."
+    Stage-And-InstallConfig $savedUrl
+    Stop-RunnerCleanly
+    Start-And-VerifyRunner
+}
+
+function Invoke-RollbackInteractive([string]$TargetMode = "") {
+    $hasCfgBak = Test-Path $BackupConfig
+    $hasExeBak = Test-Path $BackupExe
+
+    if (-not $hasCfgBak -and -not $hasExeBak) {
+        throw "No backup files found ($BackupConfig or $BackupExe)."
+    }
+
+    if (-not $TargetMode) {
+        $curVer = Get-InstalledSingBoxVersion
+        $bakVer = if ($hasExeBak) { Get-SingBoxBinaryVersion $BackupExe } else { $null }
+        Write-Host ""
+        Write-Host "Available Backups for Rollback:" -ForegroundColor Cyan
+        if ($hasCfgBak) {
+            $cfgTime = (Get-Item $BackupConfig).LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
+            Write-Host "  [1] Restore previous config.json (saved $cfgTime)"
+        }
+        if ($hasExeBak) {
+            $bakLabel = if ($bakVer) { "v$bakVer" } else { "unknown" }
+            $curLabel = if ($curVer) { "v$curVer" } else { "unknown" }
+            Write-Host "  [2] Restore previous sing-box.exe ($bakLabel, current: $curLabel)"
+        }
+        if ($hasCfgBak -and $hasExeBak) {
+            Write-Host "  [3] Restore BOTH config.json and sing-box.exe"
+        }
+        Write-Host "  [0] Cancel"
+        $sel = Read-Host "Choose rollback target"
+        switch ($sel) {
+            "1" { $TargetMode = "config" }
+            "2" { $TargetMode = "core" }
+            "3" { $TargetMode = "both" }
+            default { Write-Info "Rollback cancelled."; return }
+        }
+    }
+
+    if ($TargetMode -in @("config", "both")) {
+        if (-not $hasCfgBak) { throw "No config backup found at $BackupConfig." }
+        Test-SingBoxConfigFile $BackupConfig
+        $tempSwap = Join-Path $TempDir "config.swap.json"
+        New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+        if (Test-Path $TargetConfig) { Copy-Item $TargetConfig $tempSwap -Force }
+        Copy-Item -Path $BackupConfig -Destination $TargetConfig -Force
+        if (Test-Path $tempSwap) { Move-Item $tempSwap $BackupConfig -Force }
+        Protect-SensitiveFile $TargetConfig
+        Protect-SensitiveFile $BackupConfig
+        Write-Ok "Swapped config.json with config.json.bak."
+    }
+
+    if ($TargetMode -in @("core", "both")) {
+        if (-not $hasExeBak) { throw "No core binary backup found at $BackupExe." }
+        Stop-RunnerCleanly
+        $tempExeSwap = Join-Path $TempDir "sing-box.swap.exe"
+        New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+        if (Test-Path $ExePath) { Copy-Item $ExePath $tempExeSwap -Force }
+        Copy-Item -Path $BackupExe -Destination $ExePath -Force
+        if (Test-Path $tempExeSwap) { Move-Item $tempExeSwap $BackupExe -Force }
+        $restoredVer = Get-InstalledSingBoxVersion
+        Write-Ok "Swapped sing-box.exe with backup (now v$restoredVer)."
+    }
+
+    if (Test-Path $TargetConfig) {
+        Test-SingBoxConfigFile $TargetConfig
+        Stop-RunnerCleanly
+        Start-And-VerifyRunner
+    }
+}
+
+function Show-LogView([string]$Mode = "") {
+    if (-not (Test-Path $LogFile)) {
+        Write-Warn "No log file found at $LogFile"
+        return
+    }
+    if (-not $Mode) {
+        $Mode = Read-Host "Press Enter for last 30 lines, 'errors' for ERROR/FATAL only, or 'live' to stream"
+    }
+    switch ($Mode.Trim().ToLower()) {
+        "live" {
+            Write-Info "Streaming $LogFile (Press Ctrl+C to exit)..."
+            Get-Content $LogFile -Tail 30 -Wait
+        }
+        "errors" {
+            Write-Info "Showing recent ERROR / FATAL entries from $LogFile..."
+            $matches = Select-String -Path $LogFile -Pattern "\b(ERROR|FATAL)\b" | Select-Object -Last 30
+            if (-not $matches) {
+                Write-Ok "No ERROR or FATAL entries found in $LogFile."
+            } else {
+                foreach ($m in $matches) {
+                    Write-Host $m.Line -ForegroundColor Red
+                }
+            }
+        }
+        default {
+            Get-Content $LogFile -Tail 30
+        }
+    }
+}
+
 function Resolve-ChannelInteractive {
     if ($PreRelease) { return "prerelease" }
     $current = Get-ReleaseChannel
@@ -483,12 +698,13 @@ function Resolve-ChannelInteractive {
 function Resolve-ConfigInteractive([string]$ProvidedPath) {
     if ($ProvidedPath) { return $ProvidedPath }
 
+    $savedUrl = Get-SavedConfigSourceUrl
     $candidates = @(
         (Join-Path (Get-Location) "config.json"),
         (Join-Path $env:USERPROFILE "Downloads\config.json"),
         $TargetConfig
     )
-    $detected = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $detected = if ($savedUrl) { $savedUrl } else { ($candidates | Where-Object { Test-Path $_ } | Select-Object -First 1) }
 
     Write-Host ""
     if ($detected) {
@@ -519,6 +735,24 @@ function Toggle-AutoUpdateTask {
     }
 }
 
+function Toggle-AutoRestartTask {
+    $existingTask = Get-ScheduledTask -TaskName $RestartTaskName -ErrorAction SilentlyContinue
+    if ($existingTask) {
+        Unregister-ScheduledTask -TaskName $RestartTaskName -Confirm:$false
+        Write-Ok "Disabled 6-hour automatic core restart task."
+    } else {
+        if (-not (Test-Path $LocalScript)) {
+            throw "Local script not found at $LocalScript. Run Install first."
+        }
+        $taskAction  = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$LocalScript`" -Action restart"
+        $taskTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours(6) -RepetitionInterval (New-TimeSpan -Hours 6)
+        $principal   = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        $settings    = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $RestartTaskName -Action $taskAction -Trigger $taskTrigger -Principal $principal -Settings $settings | Out-Null
+        Write-Ok "Enabled automatic core restart every 6 hours (next restart at $((Get-Date).AddHours(6).ToString('HH:mm')))."
+    }
+}
+
 function Switch-ChannelAndUpdate {
     if (-not (Test-Path $ExePath)) { throw "sing-box is not installed in $InstallDir. Run Install first." }
     $current = Get-ReleaseChannel
@@ -527,10 +761,10 @@ function Switch-ChannelAndUpdate {
     Set-ReleaseChannel $next
     $updated = Install-SingBoxBinary -SkipIfLatest -Channel $next
     if ($updated) {
-        Write-Info "Stopping '$ServiceName' to apply $next core..."
-        Stop-RunnerCleanly
-        if (Test-Path $TargetConfig) { Test-SingBoxConfigFile $TargetConfig }
-        Start-And-VerifyRunner
+        if (Test-Path $TargetConfig) {
+            Test-SingBoxConfigFile $TargetConfig
+            Start-And-VerifyRunner
+        }
     }
 }
 
@@ -546,7 +780,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             }
 
             Register-SingBoxTask
-            Save-SelfForCli
+            $null = Save-SelfForCli
 
             if (Test-Path $TargetConfig) {
                 Protect-SensitiveFile $TargetConfig
@@ -559,15 +793,16 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 
         "update" {
             if (-not (Test-Path $ExePath)) { throw "sing-box is not installed in $InstallDir." }
-            Save-SelfForCli -ForceRemoteRefresh
+            $scriptRefreshed = Save-SelfForCli -ForceRemoteRefresh
             $channel = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
             $updated = Install-SingBoxBinary -SkipIfLatest -Channel $channel
             if ($updated) {
-                Write-Info "Stopping '$ServiceName' to apply binary update..."
-                Stop-RunnerCleanly
-                if (Test-Path $TargetConfig) { Test-SingBoxConfigFile $TargetConfig }
-                Start-And-VerifyRunner
+                if (Test-Path $TargetConfig) {
+                    Test-SingBoxConfigFile $TargetConfig
+                    Start-And-VerifyRunner
+                }
             }
+            return $scriptRefreshed
         }
 
         "restart" {
@@ -616,18 +851,31 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             }
         }
 
+        "refresh-config" {
+            Invoke-ConfigRefresh
+        }
+
+        "rollback" {
+            Invoke-RollbackInteractive -TargetMode "both"
+        }
+
+        "check-ip" {
+            Test-ProxyConnectivity
+        }
+
         "logs" {
-            if (-not (Test-Path $LogFile)) {
-                Write-Warn "No log file found at $LogFile"
-                return
-            }
-            Write-Info "Streaming $LogFile (Press Ctrl+C to exit)..."
-            Get-Content $LogFile -Tail 30 -Wait
+            Show-LogView -Mode "live"
+        }
+
+        "errors" {
+            Show-LogView -Mode "errors"
         }
 
         "status" {
             $state = Get-RunnerState
             $updTask = Get-ScheduledTask -TaskName $UpdateTaskName -ErrorAction SilentlyContinue
+            $rstTask = Get-ScheduledTask -TaskName $RestartTaskName -ErrorAction SilentlyContinue
+            $savedUrl = Get-SavedConfigSourceUrl
             Write-Host ""
             if ($state -eq "Not Installed") {
                 Write-Warn "Scheduled Task '$ServiceName' is not installed."
@@ -636,11 +884,16 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 $verLabel = if ($ver) { "v$ver" } else { "unknown" }
                 $chan = Get-ReleaseChannel
                 $autoUpd = if ($updTask) { "Enabled (Sundays 04:00)" } else { "Disabled" }
+                $autoRst = if ($rstTask) { "Enabled (Every 6 hours)" } else { "Disabled" }
                 $color = if ($state -eq "Running") { "Green" } else { "Yellow" }
-                Write-Host "  Task        : $ServiceName [$state] (Native Scheduled Task)" -ForegroundColor $color
-                Write-Host "  Core        : $verLabel ($chan)"
-                Write-Host "  Auto-Update : $autoUpd"
+                Write-Host "  Task         : $ServiceName [$state] (Native Scheduled Task)" -ForegroundColor $color
+                Write-Host "  Core         : $verLabel ($chan)"
+                Write-Host "  Auto-Update  : $autoUpd"
+                Write-Host "  Auto-Restart : $autoRst"
                 Write-Host "  Config      : $TargetConfig"
+                if ($savedUrl) {
+                    Write-Host "  Config URL  : $savedUrl"
+                }
                 Write-Host "  Logs        : $LogFile"
             }
             Write-Host ""
@@ -653,6 +906,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 
             Unregister-ScheduledTask -TaskName $ServiceName -Confirm:$false -ErrorAction SilentlyContinue
             Unregister-ScheduledTask -TaskName $UpdateTaskName -Confirm:$false -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $RestartTaskName -Confirm:$false -ErrorAction SilentlyContinue
             Remove-NetFirewallRule -DisplayName "sing-box Core" -ErrorAction SilentlyContinue
 
             $binDir = Join-Path $InstallDir "bin"
@@ -673,7 +927,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 try {
     if ($Action) {
         $chan = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
-        Invoke-Action -SelectedAction $Action -SelectedConfig $ConfigPath -SelectedChannel $chan
+        $null = Invoke-Action -SelectedAction $Action -SelectedConfig $ConfigPath -SelectedChannel $chan
     } else {
         while ($true) {
             try {
@@ -684,6 +938,9 @@ try {
                 $verSuffix = if ($ver) { " | Core: v$ver ($chan)" } else { " | Channel: $chan" }
                 $updTask = Get-ScheduledTask -TaskName $UpdateTaskName -ErrorAction SilentlyContinue
                 $autoLabel = if ($updTask) { "ON" } else { "OFF" }
+                $rstTask = Get-ScheduledTask -TaskName $RestartTaskName -ErrorAction SilentlyContinue
+                $restartLabel = if ($rstTask) { "ON" } else { "OFF" }
+                $hasRemoteUrl = $null -ne (Get-SavedConfigSourceUrl)
 
                 Write-Host "==========================================================" -ForegroundColor Cyan
                 Write-Host "   sing-box Windows Manager (Native Scheduled Task)       " -ForegroundColor Cyan
@@ -695,10 +952,18 @@ try {
                 Write-Host "  [4] Validate Config & Restart Task"
                 Write-Host "  [5] Start / Stop Task"
                 Write-Host "  [6] Edit config.json (with Auto-Validation)"
-                Write-Host "  [7] Show Status & Details"
-                Write-Host "  [8] View Logs (Recent / Live Tail)"
-                Write-Host "  [9] Toggle Weekly Auto-Update [Currently: $autoLabel]"
-                Write-Host " [10] Uninstall & Clean Up"
+                if ($hasRemoteUrl) {
+                    Write-Host "  [7] Refresh Config from Saved HTTPS URL"
+                } else {
+                    Write-Host "  [7] Refresh Config from Saved HTTPS URL (none saved)" -ForegroundColor DarkGray
+                }
+                Write-Host "  [8] Rollback Previous Config / Core Backup"
+                Write-Host "  [9] Test Proxy Connectivity & Exit IP"
+                Write-Host " [10] Show Status & Details"
+                Write-Host " [11] View Logs (Recent / Errors / Live Tail)"
+                Write-Host " [12] Toggle Weekly Auto-Update [Currently: $autoLabel]"
+                Write-Host " [13] Toggle 6-Hour Auto-Restart [Currently: $restartLabel]"
+                Write-Host " [14] Uninstall & Clean Up"
                 Write-Host "  [0] Exit"
                 Write-Host "==========================================================" -ForegroundColor Cyan
 
@@ -707,32 +972,36 @@ try {
                     "1" {
                         $selectedChan = Resolve-ChannelInteractive
                         $cfg = Resolve-ConfigInteractive -ProvidedPath $ConfigPath
-                        Invoke-Action -SelectedAction "install" -SelectedConfig $cfg -SelectedChannel $selectedChan
+                        $null = Invoke-Action -SelectedAction "install" -SelectedConfig $cfg -SelectedChannel $selectedChan
                     }
-                    "2" { Invoke-Action -SelectedAction "update" -SelectedConfig "" }
+                    "2" {
+                        $reloaded = Invoke-Action -SelectedAction "update" -SelectedConfig ""
+                        if ($reloaded -and (Test-Path $LocalScript)) {
+                            Write-Info "Hot-reloading updated manager script..."
+                            Start-Sleep -Milliseconds 700
+                            & $LocalScript
+                            return
+                        }
+                    }
                     "3" { Switch-ChannelAndUpdate }
-                    "4" { Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
+                    "4" { $null = Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
                     "5" {
                         $state = Get-RunnerState
                         if ($state -eq "Not Installed") { Write-Warn "Task is not installed." }
-                        elseif ($state -eq "Running") { Invoke-Action -SelectedAction "stop" -SelectedConfig "" }
-                        else { Invoke-Action -SelectedAction "start" -SelectedConfig "" }
+                        elseif ($state -eq "Running") { $null = Invoke-Action -SelectedAction "stop" -SelectedConfig "" }
+                        else { $null = Invoke-Action -SelectedAction "start" -SelectedConfig "" }
                     }
-                    "6" { Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
-                    "7" { Invoke-Action -SelectedAction "status" -SelectedConfig "" }
-                    "8" {
-                        if (-not (Test-Path $LogFile)) {
-                            Write-Warn "No log file found at $LogFile"
-                        } else {
-                            $mode = Read-Host "Press Enter for last 30 lines, or type 'live' to stream"
-                            if ($mode -eq "live") { Invoke-Action -SelectedAction "logs" -SelectedConfig "" }
-                            else { Get-Content $LogFile -Tail 30 }
-                        }
-                    }
-                    "9" { Toggle-AutoUpdateTask }
-                    "10" {
+                    "6" { $null = Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
+                    "7" { Invoke-ConfigRefresh }
+                    "8" { Invoke-RollbackInteractive }
+                    "9" { Test-ProxyConnectivity }
+                    "10" { $null = Invoke-Action -SelectedAction "status" -SelectedConfig "" }
+                    "11" { Show-LogView }
+                    "12" { Toggle-AutoUpdateTask }
+                    "13" { Toggle-AutoRestartTask }
+                    "14" {
                         $confirm = Read-Host "Type YES to completely remove sing-box"
-                        if ($confirm -eq "YES") { Invoke-Action -SelectedAction "uninstall" -SelectedConfig "" }
+                        if ($confirm -eq "YES") { $null = Invoke-Action -SelectedAction "uninstall" -SelectedConfig "" }
                     }
                     "0" { return }
                     default { Write-Warn "Invalid selection." }
