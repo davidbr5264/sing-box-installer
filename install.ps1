@@ -119,6 +119,52 @@ function Write-Info([string]$msg) { Write-Host "[INFO]  $msg" -ForegroundColor C
 function Write-Ok([string]$msg)   { Write-Host "[OK]    $msg" -ForegroundColor Green }
 function Write-Warn([string]$msg) { Write-Host "[WARN]  $msg" -ForegroundColor Yellow }
 
+function Invoke-CurlFallback {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $false)][string]$OutFile = "",
+        [Parameter(Mandatory = $false)][hashtable]$Headers = @{ "User-Agent" = "sing-box-installer" },
+        [Parameter(Mandatory = $false)][int]$TimeoutSec = 20
+    )
+    $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    if (-not $curlCmd) {
+        throw "curl.exe is not available for IPv4 fallback."
+    }
+
+    $targetFile = if ($OutFile) { $OutFile } else { Join-Path $env:TEMP ("singbox-curl-" + [System.IO.Path]::GetRandomFileName()) }
+    $headerArgs = @()
+    foreach ($k in $Headers.Keys) {
+        $headerArgs += @("-H", "${k}: $($Headers[$k])")
+    }
+
+    try {
+        # Try dual-stack first, then force IPv4 (-4) if IPv6 routing is broken on this network
+        foreach ($ipFlag in @(@(), @("-4"))) {
+            $args = @("-fsSL", "--connect-timeout", "10", "--max-time", "$TimeoutSec") + $ipFlag + $headerArgs + @("-o", $targetFile, $Uri)
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $errOut = & $curlCmd.Source @args 2>&1
+                $code = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($code -eq 0 -and (Test-Path $targetFile)) {
+                if ($OutFile) {
+                    return $true
+                } else {
+                    return (Get-Content -Path $targetFile -Raw -Encoding UTF8)
+                }
+            }
+        }
+        throw "curl.exe failed to download $Uri (exit code $code): $($errOut -join ' ')"
+    } finally {
+        if (-not $OutFile -and (Test-Path $targetFile)) {
+            Remove-Item -Path $targetFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Invoke-SafeWebRequest {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
@@ -137,9 +183,13 @@ function Invoke-SafeWebRequest {
     try {
         return Invoke-WebRequest @params
     } catch {
-        # Retry once bypassing any configured proxy if connection fails
         [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
-        return Invoke-WebRequest @params
+        try {
+            return Invoke-WebRequest @params
+        } catch {
+            # Fallback to curl.exe (handles Happy Eyeballs & IPv4 fallback when .NET HttpWebRequest fails on IPv6)
+            return Invoke-CurlFallback -Uri $Uri -OutFile $OutFile -Headers $Headers -TimeoutSec $TimeoutSec
+        }
     }
 }
 
@@ -159,7 +209,12 @@ function Invoke-SafeRestMethod {
         return Invoke-RestMethod @params
     } catch {
         [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
-        return Invoke-RestMethod @params
+        try {
+            return Invoke-RestMethod @params
+        } catch {
+            $jsonRaw = Invoke-CurlFallback -Uri $Uri -Headers $Headers -TimeoutSec $TimeoutSec
+            return ($jsonRaw | ConvertFrom-Json)
+        }
     }
 }
 
