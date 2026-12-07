@@ -51,7 +51,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.3"
+$ScriptVersion      = "2.3.4"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -1676,23 +1676,28 @@ function Clear-OrphanedTunAdapters {
     if (Get-Process -Name "sing-box" -ErrorAction SilentlyContinue) { return }
     $tunNames = Get-ConfiguredTunInterfaceNames
 
-    foreach ($ifName in $tunNames) {
-        $adapter = Get-NetAdapter -Name $ifName -ErrorAction SilentlyContinue
-        if (-not $adapter) { continue }
+    $ghostDevices = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {
+        $dev = $_
+        ($dev.InstanceId -like "*WINTUN*") -or
+        ($dev.FriendlyName -like "*Wintun*") -or
+        ($tunNames | Where-Object { $dev.FriendlyName -like "*$_*" })
+    })
 
-        Write-Info "Releasing orphaned TUN adapter '$ifName'..."
-        Disable-NetAdapter -Name $ifName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-        if ($adapter.InterfaceDescription) {
-            Get-PnpDevice -Class Net -ErrorAction SilentlyContinue |
-                Where-Object { $_.FriendlyName -eq $adapter.InterfaceDescription -or $_.InstanceId -like "*WINTUN*" } |
-                ForEach-Object { & pnputil.exe /remove-device "$($_.InstanceId)" 2>$null | Out-Null }
-        }
+    foreach ($dev in $ghostDevices) {
+        Write-Info "Removing orphaned TUN device '$($dev.FriendlyName)' ($($dev.InstanceId))..."
+        & pnputil.exe /remove-device "$($dev.InstanceId)" 2>$null | Out-Null
+    }
 
-        $tunDeadline = (Get-Date).AddSeconds(3)
-        while ((Get-Date) -lt $tunDeadline) {
-            if (-not (Get-NetAdapter -Name $ifName -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 250
+    $tunDeadline = (Get-Date).AddSeconds(3)
+    while ((Get-Date) -lt $tunDeadline) {
+        $stillExists = $false
+        foreach ($ifName in $tunNames) {
+            if (Get-NetAdapter -IncludeHidden -Name "*$ifName*" -ErrorAction SilentlyContinue) {
+                $stillExists = $true; break
+            }
         }
+        if (-not $stillExists) { break }
+        Start-Sleep -Milliseconds 250
     }
 }
 
