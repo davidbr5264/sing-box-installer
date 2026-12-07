@@ -1,21 +1,38 @@
 <#
 .SYNOPSIS
-    Interactive & unattended Windows background runner for sing-box (Native Scheduled Task + SHA256 verification).
+    Interactive & unattended Windows background runner for sing-box (Native Scheduled Task + SHA256 verification + vless:// import + Proxy Bypass).
 .USAGE
     Interactive (one-liner):
         irm https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1 | iex
 
     Unattended with config.json (local path or HTTPS URL):
         & ([scriptblock]::Create((irm https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1))) -Action install -ConfigPath "C:\path\to\config.json"
+
+    Unattended with vless:// link or Base64 subscription URL + proxy bypass rules:
+        & ([scriptblock]::Create((irm https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1))) -Action import-vless -VlessUrl "vless://..." -BypassDomains "ac.lk","*.local" -BypassApps "steam.exe","FL64.exe"
+
+    Manage proxy bypass rules directly:
+        & "C:\Program Files\sing-box\install.ps1" -Action add-bypass -BypassDomains "example.com","full:login.live.com" -BypassApps "discord.exe"
+        & "C:\Program Files\sing-box\install.ps1" -Action remove-bypass -BypassDomains "example.com" -BypassApps "discord.exe"
+        & "C:\Program Files\sing-box\install.ps1" -Action list-bypass
 #>
 
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("", "install", "update", "update-script", "update-core", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
+    [ValidateSet("", "install", "import-vless", "add-bypass", "remove-bypass", "list-bypass", "update", "update-script", "update-core", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
     [string]$Action = "",
 
     [Parameter(Mandatory = $false)]
     [string]$ConfigPath = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$VlessUrl = "",
+
+    [Parameter(Mandatory = $false)]
+    [string[]]$BypassDomains = @(),
+
+    [Parameter(Mandatory = $false)]
+    [string[]]$BypassApps = @(),
 
     [Parameter(Mandatory = $false)]
     [switch]$PreRelease,
@@ -30,7 +47,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion = "2.0.0"
+$ScriptVersion = "2.2.0"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -72,10 +89,16 @@ if (-not $isAdmin) {
     $defaultServiceName = "sing-box"
     $defaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 
+    $flatBypassDomains = @($BypassDomains | ForEach-Object { $_ -split '[,;\r\n]+' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $flatBypassApps    = @($BypassApps    | ForEach-Object { $_ -split '[,;\r\n]+' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
     if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
         $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
         if ($Action)                                { $argList += " -Action `"$Action`"" }
         if ($ConfigPath)                            { $argList += " -ConfigPath `"$ConfigPath`"" }
+        if ($VlessUrl)                              { $argList += " -VlessUrl `"$VlessUrl`"" }
+        if ($flatBypassDomains.Count -gt 0)         { $argList += " -BypassDomains " + (($flatBypassDomains | ForEach-Object { "`"$_`"" }) -join ",") }
+        if ($flatBypassApps.Count -gt 0)            { $argList += " -BypassApps "    + (($flatBypassApps    | ForEach-Object { "`"$_`"" }) -join ",") }
         if ($PreRelease)                            { $argList += " -PreRelease" }
         if ($InstallDir -ne $defaultInstallDir)     { $argList += " -InstallDir `"$InstallDir`"" }
         if ($ServiceName -ne $defaultServiceName)   { $argList += " -ServiceName `"$ServiceName`"" }
@@ -83,11 +106,14 @@ if (-not $isAdmin) {
         Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     } else {
         $escapedUrl = $ScriptUrl.Replace("'", "''")
-        $hasCustomParams = $Action -or $PreRelease -or $ConfigPath -or ($InstallDir -ne $defaultInstallDir) -or ($ServiceName -ne $defaultServiceName) -or ($ScriptUrl -ne $defaultScriptUrl)
+        $hasCustomParams = $Action -or $PreRelease -or $ConfigPath -or $VlessUrl -or ($flatBypassDomains.Count -gt 0) -or ($flatBypassApps.Count -gt 0) -or ($InstallDir -ne $defaultInstallDir) -or ($ServiceName -ne $defaultServiceName) -or ($ScriptUrl -ne $defaultScriptUrl)
         $cmd = if ($hasCustomParams) {
             $parts = @("& ([scriptblock]::Create((irm '$escapedUrl').TrimStart([char]0xFEFF)))")
             if ($Action)                              { $parts += "-Action '$($Action.Replace("'", "''"))'" }
             if ($ConfigPath)                          { $parts += "-ConfigPath '$($ConfigPath.Replace("'", "''"))'" }
+            if ($VlessUrl)                            { $parts += "-VlessUrl '$($VlessUrl.Replace("'", "''"))'" }
+            if ($flatBypassDomains.Count -gt 0)       { $parts += "-BypassDomains @(" + (($flatBypassDomains | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ",") + ")" }
+            if ($flatBypassApps.Count -gt 0)          { $parts += "-BypassApps @("    + (($flatBypassApps    | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ",") + ")" }
             if ($PreRelease)                          { $parts += "-PreRelease" }
             if ($InstallDir -ne $defaultInstallDir)   { $parts += "-InstallDir '$($InstallDir.Replace("'", "''"))'" }
             if ($ServiceName -ne $defaultServiceName) { $parts += "-ServiceName '$($ServiceName.Replace("'", "''"))'" }
@@ -111,6 +137,7 @@ $LegacyNssmExe    = Join-Path $InstallDir "nssm.exe"
 $TargetConfig     = Join-Path $InstallDir "config.json"
 $BackupConfig     = Join-Path $InstallDir "config.json.bak"
 $ConfigSourceFile = Join-Path $InstallDir "config-source.txt"
+$BypassStoreFile  = Join-Path $InstallDir "bypass.json"
 $LocalScript      = Join-Path $InstallDir "install.ps1"
 $BackupScript     = Join-Path $InstallDir "install.ps1.bak"
 $ScriptMetaFile   = Join-Path $InstallDir "script-meta.json"
@@ -153,7 +180,6 @@ function Invoke-CurlFallback {
     [System.IO.File]::WriteAllLines($curlCfgFile, $cfgLines, (New-Object System.Text.UTF8Encoding($false)))
 
     try {
-        # Try dual-stack first, then force IPv4 (-4) if IPv6 routing is broken on this network
         $errOut = ""
         $code = 1
         foreach ($ipFlag in @(@(), @("-4"))) {
@@ -207,7 +233,6 @@ function Invoke-SafeWebRequest {
         try {
             return Invoke-WebRequest @params
         } catch {
-            # Fallback to curl.exe (handles Happy Eyeballs & IPv4 fallback when .NET HttpWebRequest fails on IPv6)
             return Invoke-CurlFallback -Uri $Uri -OutFile $OutFile -Headers $Headers -TimeoutSec $TimeoutSec
         }
     }
@@ -249,7 +274,6 @@ function Get-CpuArch {
 function Protect-SensitiveFile([string]$FilePath) {
     if (-not (Test-Path $FilePath)) { return }
     try {
-        # Restrict ACLs to SYSTEM and Builtin Administrators only
         & icacls.exe $FilePath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" 2>$null | Out-Null
     } catch {
         Write-Warn "Could not tighten ACLs on ${FilePath}: $_"
@@ -333,6 +357,992 @@ function Get-RunnerState {
     return "Stopped"
 }
 
+function Normalize-DomainOrHost([string]$HostName) {
+    $h = $HostName.Trim().Trim('[', ']')
+    if ([string]::IsNullOrWhiteSpace($h)) { return $h }
+    $ipObj = $null
+    if ([System.Net.IPAddress]::TryParse($h, [ref]$ipObj)) {
+        return $h
+    }
+    try {
+        $idn = New-Object System.Globalization.IdnMapping
+        return $idn.GetAscii($h.ToLowerInvariant())
+    } catch {
+        return $h.ToLowerInvariant()
+    }
+}
+
+# ==============================================================================
+# Proxy Bypass Store & Live Config Rule Injector (Domains & Applications)
+# ==============================================================================
+
+function Normalize-BypassDomainEntry([string]$RawEntry) {
+    if ([string]::IsNullOrWhiteSpace($RawEntry)) { return $null }
+    $s = $RawEntry.Trim().Trim('"').Trim("'")
+    if (-not $s) { return $null }
+
+    $isExact = $false
+    if ($s -match '(?i)^full:(.+)$') {
+        $isExact = $true
+        $s = $Matches[1].Trim()
+    } elseif ($s -match '(?i)^domain:(.+)$') {
+        $s = $Matches[1].Trim()
+    }
+
+    # Strip URL scheme, path, query, fragment, and port if pasted as a full URL
+    if ($s -match '^[a-zA-Z][a-zA-Z0-9+\-.]*://') {
+        $u = $null
+        if ([Uri]::TryCreate($s, [UriKind]::Absolute, [ref]$u) -and $u.Host) {
+            $s = $u.Host
+        }
+    } else {
+        $s = ($s -split '[/?#]')[0]
+        $s = ($s -split ':')[0]
+    }
+
+    $s = $s.Trim()
+    if ($s.StartsWith("*.")) {
+        $s = $s.Substring(2)
+    } elseif ($s.StartsWith(".")) {
+        $s = $s.Substring(1)
+    }
+    $s = $s.TrimEnd(".")
+    if ([string]::IsNullOrWhiteSpace($s)) { return $null }
+
+    $asciiHost = Normalize-DomainOrHost $s
+    if ($asciiHost -notmatch '^[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)*$') {
+        throw "Invalid bypass domain '$RawEntry'."
+    }
+    if ($isExact) { return "full:$asciiHost" }
+    return $asciiHost
+}
+
+function Normalize-BypassAppEntry([string]$RawEntry) {
+    if ([string]::IsNullOrWhiteSpace($RawEntry)) { return $null }
+    $s = $RawEntry.Trim().Trim('"').Trim("'")
+    if (-not $s) { return $null }
+
+    # Full Windows path (e.g. C:\Games\App\client.exe or \\server\share\app.exe)
+    if (($s -match '^[a-zA-Z]:\\') -or $s.StartsWith('\\') -or ($s -match '[\\/]')) {
+        $winPath = $s.Replace('/', '\')
+        if ($winPath -notmatch '\.exe$') {
+            $winPath = "$winPath.exe"
+        }
+        return $winPath
+    }
+
+    # Plain executable name (append .exe if omitted)
+    if ($s -notmatch '\.exe$') {
+        $s = "$s.exe"
+    }
+    return $s
+}
+
+function Get-BypassConfig {
+    $domains = @()
+    $apps    = @()
+    if (Test-Path $BypassStoreFile) {
+        try {
+            $obj = Get-Content -Path $BypassStoreFile -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            if ($obj.domains) {
+                $domains = @($obj.domains | ForEach-Object { Normalize-BypassDomainEntry "$_" } | Where-Object { $_ } | Select-Object -Unique)
+            }
+            if ($obj.apps) {
+                $apps = @($obj.apps | ForEach-Object { Normalize-BypassAppEntry "$_" } | Where-Object { $_ } | Select-Object -Unique)
+            }
+        } catch {
+            Write-Warn "Could not parse ${BypassStoreFile}: $_"
+        }
+    }
+    return [pscustomobject]@{
+        Domains = $domains
+        Apps    = $apps
+    }
+}
+
+function Save-BypassConfig {
+    param(
+        [string[]]$Domains = @(),
+        [string[]]$Apps    = @()
+    )
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+    $cleanDomains = @()
+    $seenDom = @{}
+    foreach ($d in $Domains) {
+        $norm = Normalize-BypassDomainEntry $d
+        if ($norm -and -not $seenDom.ContainsKey($norm.ToLowerInvariant())) {
+            $seenDom[$norm.ToLowerInvariant()] = $true
+            $cleanDomains += $norm
+        }
+    }
+
+    $cleanApps = @()
+    $seenApp = @{}
+    foreach ($a in $Apps) {
+        $norm = Normalize-BypassAppEntry $a
+        if ($norm -and -not $seenApp.ContainsKey($norm.ToLowerInvariant())) {
+            $seenApp[$norm.ToLowerInvariant()] = $true
+            $cleanApps += $norm
+        }
+    }
+
+    $payload = [ordered]@{
+        domains = $cleanDomains
+        apps    = $cleanApps
+    } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($BypassStoreFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
+    Protect-SensitiveFile $BypassStoreFile
+
+    return [pscustomobject]@{
+        Domains = $cleanDomains
+        Apps    = $cleanApps
+    }
+}
+
+function Split-BypassInputs([string[]]$RawItems) {
+    $out = @()
+    if (-not $RawItems) { return $out }
+    foreach ($item in $RawItems) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        foreach ($token in ($item -split '[,;\r\n]+')) {
+            $t = $token.Trim()
+            if ($t) { $out += $t }
+        }
+    }
+    return $out
+}
+
+function Add-BypassEntries {
+    param(
+        [string[]]$DomainsToAdd = @(),
+        [string[]]$AppsToAdd    = @()
+    )
+    $current = Get-BypassConfig
+    $mergedDomains = @($current.Domains) + @(Split-BypassInputs $DomainsToAdd)
+    $mergedApps    = @($current.Apps)    + @(Split-BypassInputs $AppsToAdd)
+    return (Save-BypassConfig -Domains $mergedDomains -Apps $mergedApps)
+}
+
+function Remove-BypassEntries {
+    param(
+        [string[]]$DomainsToRemove = @(),
+        [string[]]$AppsToRemove    = @()
+    )
+    $current = Get-BypassConfig
+
+    $remDomSet = @{}
+    foreach ($d in (Split-BypassInputs $DomainsToRemove)) {
+        $norm = Normalize-BypassDomainEntry $d
+        if ($norm) {
+            $remDomSet[$norm.ToLowerInvariant()] = $true
+            # Also match bare vs full: prefix if user omitted it on removal
+            $bare = $norm -replace '^full:', ''
+            $remDomSet[$bare.ToLowerInvariant()] = $true
+            $remDomSet["full:$($bare.ToLowerInvariant())"] = $true
+        }
+    }
+
+    $remAppSet = @{}
+    foreach ($a in (Split-BypassInputs $AppsToRemove)) {
+        $norm = Normalize-BypassAppEntry $a
+        if ($norm) {
+            $remAppSet[$norm.ToLowerInvariant()] = $true
+        }
+    }
+
+    $keptDomains = @($current.Domains | Where-Object { -not $remDomSet.ContainsKey($_.ToLowerInvariant()) })
+    $keptApps    = @($current.Apps    | Where-Object { -not $remAppSet.ContainsKey($_.ToLowerInvariant()) })
+
+    return (Save-BypassConfig -Domains $keptDomains -Apps $keptApps)
+}
+
+function Build-BypassRuleLists($BypassCfg) {
+    $exactDomains  = @()
+    $suffixDomains = @()
+    foreach ($d in $BypassCfg.Domains) {
+        if ($d -match '^full:(.+)$') {
+            $exactDomains += $Matches[1]
+        } else {
+            $suffixDomains += $d
+        }
+    }
+
+    $procNames = @()
+    $procPaths = @()
+    foreach ($a in $BypassCfg.Apps) {
+        if ($a -match '[\\]') {
+            $procPaths += $a
+        } else {
+            $procNames += $a
+        }
+    }
+
+    return [pscustomobject]@{
+        ExactDomains  = $exactDomains
+        SuffixDomains = $suffixDomains
+        ProcNames     = $procNames
+        ProcPaths     = $procPaths
+        HasDomains    = ($exactDomains.Count -gt 0 -or $suffixDomains.Count -gt 0)
+        HasApps       = ($procNames.Count -gt 0 -or $procPaths.Count -gt 0)
+    }
+}
+
+function Merge-BypassRulesIntoConfigObject([object]$CfgObj) {
+    $bypass = Get-BypassConfig
+    $lists  = Build-BypassRuleLists $bypass
+
+    # Helper to detect rules previously injected by this manager
+    $isManagedRule = {
+        param($rule)
+        if ($null -eq $rule) { return $false }
+        $props = $rule.PSObject.Properties.Name
+        if ($props -contains "_managed_by" -and $rule._managed_by -eq "singbox-installer-bypass") { return $true }
+        if ($props -contains "rule_set" -and ($rule.rule_set -contains "singbox-installer-bypass")) { return $true }
+        return $false
+    }
+
+    # --- 1. Update dns.rules (resolve bypassed domains & apps via direct_dns) ---
+    if ($CfgObj.dns) {
+        $directDnsTag = "direct_dns"
+        if ($CfgObj.dns.servers) {
+            $hasDirectDns = $null -ne ($CfgObj.dns.servers | Where-Object { $_.tag -eq "direct_dns" } | Select-Object -First 1)
+            if (-not $hasDirectDns) {
+                $fallbackSrv = $CfgObj.dns.servers | Where-Object { $_.tag -in @("direct", "local", "bootstrap_dns") } | Select-Object -First 1
+                if ($fallbackSrv) { $directDnsTag = $fallbackSrv.tag }
+            }
+        }
+
+        $existingDnsRules = @()
+        if ($CfgObj.dns.rules) {
+            $existingDnsRules = @($CfgObj.dns.rules | Where-Object { -not (& $isManagedRule $_) })
+        }
+
+        $newDnsRules = @()
+        if ($lists.HasDomains) {
+            $domDnsRule = [ordered]@{
+                _managed_by = "singbox-installer-bypass"
+                server      = $directDnsTag
+            }
+            if ($lists.ExactDomains.Count -gt 0)  { $domDnsRule["domain"]        = $lists.ExactDomains }
+            if ($lists.SuffixDomains.Count -gt 0) { $domDnsRule["domain_suffix"] = $lists.SuffixDomains }
+            $newDnsRules += [pscustomobject]$domDnsRule
+        }
+        if ($lists.HasApps) {
+            $appDnsRule = [ordered]@{
+                _managed_by = "singbox-installer-bypass"
+                server      = $directDnsTag
+            }
+            if ($lists.ProcNames.Count -gt 0) { $appDnsRule["process_name"] = $lists.ProcNames }
+            if ($lists.ProcPaths.Count -gt 0) { $appDnsRule["process_path"] = $lists.ProcPaths }
+            $newDnsRules += [pscustomobject]$appDnsRule
+        }
+
+        $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($existingDnsRules + $newDnsRules) -Force
+    }
+
+    # --- 2. Update route.rules (route bypassed domains & apps to direct before catch-all proxy) ---
+    if ($CfgObj.route) {
+        $directOutTag = "direct"
+        if ($CfgObj.outbounds) {
+            $dirOut = $CfgObj.outbounds | Where-Object { $_.type -eq "direct" } | Select-Object -First 1
+            if ($dirOut -and $dirOut.tag) { $directOutTag = $dirOut.tag }
+        }
+
+        $existingRouteRules = @()
+        if ($CfgObj.route.rules) {
+            $existingRouteRules = @($CfgObj.route.rules | Where-Object { -not (& $isManagedRule $_) })
+        }
+
+        $managedRouteRules = @()
+        if ($lists.HasDomains) {
+            $domRouteRule = [ordered]@{
+                _managed_by = "singbox-installer-bypass"
+                outbound    = $directOutTag
+            }
+            if ($lists.ExactDomains.Count -gt 0)  { $domRouteRule["domain"]        = $lists.ExactDomains }
+            if ($lists.SuffixDomains.Count -gt 0) { $domRouteRule["domain_suffix"] = $lists.SuffixDomains }
+            $managedRouteRules += [pscustomobject]$domRouteRule
+        }
+        if ($lists.HasApps) {
+            $appRouteRule = [ordered]@{
+                _managed_by = "singbox-installer-bypass"
+                outbound    = $directOutTag
+            }
+            if ($lists.ProcNames.Count -gt 0) { $appRouteRule["process_name"] = $lists.ProcNames }
+            if ($lists.ProcPaths.Count -gt 0) { $appRouteRule["process_path"] = $lists.ProcPaths }
+            $managedRouteRules += [pscustomobject]$appRouteRule
+        }
+
+        # Insert before any catch-all port_range 0:65535 rule if present, otherwise append at end (before route.final)
+        $rebuiltRouteRules = @()
+        $inserted = $false
+        foreach ($r in $existingRouteRules) {
+            $rProps = $r.PSObject.Properties.Name
+            if (-not $inserted -and ($rProps -contains "port_range") -and ($r.port_range -contains "0:65535")) {
+                $rebuiltRouteRules += $managedRouteRules
+                $inserted = $true
+            }
+            $rebuiltRouteRules += $r
+        }
+        if (-not $inserted) {
+            $rebuiltRouteRules += $managedRouteRules
+        }
+
+        $CfgObj.route | Add-Member -MemberType NoteProperty -Name "rules" -Value $rebuiltRouteRules -Force
+    }
+
+    return $CfgObj
+}
+
+function Apply-BypassRulesToConfigFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$ConfigFilePath,
+        [switch]$InPlaceLiveReload
+    )
+    if (-not (Test-Path $ConfigFilePath)) { return }
+
+    $rawJson = Get-Content -Path $ConfigFilePath -Raw -Encoding UTF8
+    $cfgObj  = $rawJson | ConvertFrom-Json -ErrorAction Stop
+    $updatedObj = Merge-BypassRulesIntoConfigObject $cfgObj
+    $newJson = $updatedObj | ConvertTo-Json -Depth 16
+
+    if ($InPlaceLiveReload) {
+        New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+        $staged = Join-Path $TempDir "config.bypass.staged.json"
+        [System.IO.File]::WriteAllText($staged, $newJson, (New-Object System.Text.UTF8Encoding($false)))
+
+        if (Test-Path $ExePath) {
+            Test-SingBoxConfigFile $staged
+        }
+
+        Copy-Item -Path $ConfigFilePath -Destination $BackupConfig -Force
+        Protect-SensitiveFile $BackupConfig
+        Move-Item -Path $staged -Destination $ConfigFilePath -Force
+        Protect-SensitiveFile $ConfigFilePath
+        Write-Ok "Applied proxy bypass rules to $ConfigFilePath."
+
+        if ((Get-RunnerState) -eq "Running") {
+            Stop-RunnerCleanly
+            Start-And-VerifyRunner
+        }
+    } else {
+        [System.IO.File]::WriteAllText($ConfigFilePath, $newJson, (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
+
+function Show-BypassSummary {
+    $bypass = Get-BypassConfig
+    Write-Host ""
+    Write-Host "==========================================================" -ForegroundColor Cyan
+    Write-Host "   Active Proxy Bypass Rules (Direct Route & Direct DNS)  " -ForegroundColor Cyan
+    Write-Host "==========================================================" -ForegroundColor Cyan
+    if ($bypass.Domains.Count -eq 0) {
+        Write-Host "  Domains      : (none)" -ForegroundColor DarkGray
+    } else {
+        Write-Host "  Domains ($($bypass.Domains.Count))  :" -ForegroundColor White
+        foreach ($d in $bypass.Domains) {
+            $matchType = if ($d.StartsWith("full:")) { "exact" } else { "suffix" }
+            Write-Host "    - $d  [$matchType]" -ForegroundColor Green
+        }
+    }
+    Write-Host ""
+    if ($bypass.Apps.Count -eq 0) {
+        Write-Host "  Applications : (none)" -ForegroundColor DarkGray
+    } else {
+        Write-Host "  Applications ($($bypass.Apps.Count)):" -ForegroundColor White
+        foreach ($a in $bypass.Apps) {
+            $matchType = if ($a -match '[\\]') { "process_path" } else { "process_name" }
+            Write-Host "    - $a  [$matchType]" -ForegroundColor Green
+        }
+    }
+    Write-Host "==========================================================" -ForegroundColor Cyan
+    Write-Host ""
+}
+
+function Manage-BypassInteractive {
+    while ($true) {
+        Show-BypassSummary
+        Write-Host "  [1] Add Bypass Domain(s) (e.g. ac.lk, *.corp.local, full:login.live.com)"
+        Write-Host "  [2] Add Bypass Application(s) by Name or Path (e.g. steam.exe, FL64.exe)"
+        Write-Host "  [3] Pick Running Windows Application(s) to Bypass"
+        Write-Host "  [4] Remove Bypass Domain(s)"
+        Write-Host "  [5] Remove Bypass Application(s)"
+        Write-Host "  [6] Clear All Bypass Rules"
+        Write-Host "  [0] Back to Main Menu"
+        Write-Host ""
+        $sub = Read-Host "Select bypass action"
+
+        switch ($sub.Trim()) {
+            "1" {
+                $raw = Read-Host "Enter domain(s) separated by commas (prefix 'full:' for exact host match)"
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    $null = Add-BypassEntries -DomainsToAdd @($raw)
+                    if (Test-Path $TargetConfig) {
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                    } else {
+                        Write-Ok "Saved bypass domain(s) to $BypassStoreFile (will apply when config.json is installed)."
+                    }
+                }
+            }
+            "2" {
+                $raw = Read-Host "Enter application executable name(s) or full path(s) separated by commas"
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    $null = Add-BypassEntries -AppsToAdd @($raw)
+                    if (Test-Path $TargetConfig) {
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                    } else {
+                        Write-Ok "Saved bypass application(s) to $BypassStoreFile (will apply when config.json is installed)."
+                    }
+                }
+            }
+            "3" {
+                $procs = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -and $_.ProcessName -ne "sing-box" } |
+                    Sort-Object ProcessName -Unique)
+                if ($procs.Count -eq 0) {
+                    Write-Warn "No windowed desktop applications detected."
+                } else {
+                    Write-Host ""
+                    Write-Host "Running Desktop Applications:" -ForegroundColor Cyan
+                    for ($i = 0; $i -lt $procs.Count; $i++) {
+                        $p = $procs[$i]
+                        $title = if ($p.MainWindowTitle) { " - $($p.MainWindowTitle)" } else { "" }
+                        Write-Host ("  [{0,2}] {1}.exe{2}" -f ($i + 1), $p.ProcessName, $title)
+                    }
+                    Write-Host ""
+                    $pickRaw = Read-Host "Enter number(s) separated by commas (e.g. 1,3) or press Enter to cancel"
+                    if (-not [string]::IsNullOrWhiteSpace($pickRaw)) {
+                        $chosenApps = @()
+                        foreach ($tok in ($pickRaw -split ',')) {
+                            $idx = 0
+                            if ([int]::TryParse($tok.Trim(), [ref]$idx) -and $idx -ge 1 -and $idx -le $procs.Count) {
+                                $chosenApps += "$($procs[$idx - 1].ProcessName).exe"
+                            }
+                        }
+                        if ($chosenApps.Count -gt 0) {
+                            $null = Add-BypassEntries -AppsToAdd $chosenApps
+                            if (Test-Path $TargetConfig) {
+                                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                            } else {
+                                Write-Ok "Saved $($chosenApps -join ', ') to $BypassStoreFile."
+                            }
+                        }
+                    }
+                }
+            }
+            "4" {
+                $raw = Read-Host "Enter domain(s) to remove (comma-separated)"
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    $null = Remove-BypassEntries -DomainsToRemove @($raw)
+                    if (Test-Path $TargetConfig) {
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                    } else {
+                        Write-Ok "Updated $BypassStoreFile."
+                    }
+                }
+            }
+            "5" {
+                $raw = Read-Host "Enter application(s) to remove (comma-separated)"
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    $null = Remove-BypassEntries -AppsToRemove @($raw)
+                    if (Test-Path $TargetConfig) {
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                    } else {
+                        Write-Ok "Updated $BypassStoreFile."
+                    }
+                }
+            }
+            "6" {
+                $confirm = Read-Host "Type YES to clear all bypass domains and applications"
+                if ($confirm -eq "YES") {
+                    $null = Save-BypassConfig -Domains @() -Apps @()
+                    if (Test-Path $TargetConfig) {
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                    } else {
+                        Write-Ok "Cleared all bypass rules."
+                    }
+                }
+            }
+            "0" { return }
+            default { Write-Warn "Invalid selection." }
+        }
+    }
+}
+
+# ==============================================================================
+# Native vless:// & Base64 Subscription Parser -> Hardened sing-box 1.14+ Config
+# ==============================================================================
+
+function Decode-UrlSafeBase64([string]$InputStr) {
+    if ([string]::IsNullOrWhiteSpace($InputStr)) { return "" }
+    $s = $InputStr.Trim() -replace '\s+', ''
+    $s = $s.Replace('-', '+').Replace('_', '/')
+    switch ($s.Length % 4) {
+        2 { $s += "==" }
+        3 { $s += "=" }
+    }
+    try {
+        $bytes = [Convert]::FromBase64String($s)
+        return [System.Text.Encoding]::UTF8.GetString($bytes)
+    } catch {
+        return ""
+    }
+}
+
+function Resolve-EchConfigFromDns([string]$Domain) {
+    try {
+        $cleanDomain = Normalize-DomainOrHost $Domain
+        $dohUrl = "https://dns.google/resolve?name=$cleanDomain&type=HTTPS"
+        $resp = Invoke-SafeRestMethod -Uri $dohUrl -TimeoutSec 8
+        if ($resp -and $resp.Answer) {
+            foreach ($ans in $resp.Answer) {
+                if ($ans.type -eq 65 -and $ans.data -match 'ech=([A-Za-z0-9+/=]+)') {
+                    return $Matches[1]
+                }
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Parse-QueryStringPreservingPlus([string]$RawQuery) {
+    $map = @{}
+    if ([string]::IsNullOrWhiteSpace($RawQuery)) { return $map }
+    $q = $RawQuery.TrimStart('?')
+    foreach ($pair in ($q -split '&')) {
+        if ([string]::IsNullOrWhiteSpace($pair)) { continue }
+        $idx = $pair.IndexOf('=')
+        if ($idx -ge 0) {
+            $k = [Uri]::UnescapeDataString($pair.Substring(0, $idx)).ToLowerInvariant()
+            # UnescapeDataString preserves '+' (crucial for base64 pbk= and ech= values)
+            $v = [Uri]::UnescapeDataString($pair.Substring($idx + 1))
+            $map[$k] = $v
+        } else {
+            $k = [Uri]::UnescapeDataString($pair).ToLowerInvariant()
+            $map[$k] = ""
+        }
+    }
+    return $map
+}
+
+function Convert-VlessUriToOutbound {
+    param(
+        [Parameter(Mandatory = $true)][string]$UriString,
+        [Parameter(Mandatory = $true)][string]$Tag
+    )
+
+    $raw = $UriString.Trim()
+    if ($raw -notmatch '^vless://([^@]+)@(\[[^\]]+\]|[^:/?#]+):(\d+)(?:/[^?#]*)?(\?[^#]*)?(?:#(.*))?$') {
+        throw "Invalid vless:// URI syntax: $raw"
+    }
+
+    $uuid      = [Uri]::UnescapeDataString($Matches[1]).Trim()
+    $server    = Normalize-DomainOrHost $Matches[2]
+    $port      = [int]$Matches[3]
+    $rawQuery  = $Matches[4]
+    $fragment  = if ($Matches[5]) { [Uri]::UnescapeDataString($Matches[5]).Trim() } else { "" }
+
+    if ([string]::IsNullOrWhiteSpace($uuid) -or [string]::IsNullOrWhiteSpace($server) -or $port -lt 1 -or $port -gt 65535) {
+        throw "Invalid UUID, host, or port in vless:// URI."
+    }
+
+    $q = Parse-QueryStringPreservingPlus $rawQuery
+    $netType  = if ($q.ContainsKey("type") -and $q["type"]) { $q["type"].ToLowerInvariant() } else { "tcp" }
+    if ($netType -eq "raw") { $netType = "tcp" }
+    $security = if ($q.ContainsKey("security") -and $q["security"]) { $q["security"].ToLowerInvariant() } else { "none" }
+    $flow     = if ($q.ContainsKey("flow")) { $q["flow"].Trim() } else { "" }
+    if ($flow -eq "xtls-rprx-vision-udp443") { $flow = "xtls-rprx-vision" }
+
+    $outbound = [ordered]@{
+        type            = "vless"
+        tag             = $Tag
+        server          = $server
+        server_port     = $port
+        uuid            = $uuid
+        packet_encoding = "xudp"
+    }
+
+    # Vision flow is only valid over TCP with TLS or Reality
+    if ($flow -and ($netType -eq "tcp") -and ($security -in @("tls", "reality"))) {
+        $outbound["flow"] = $flow
+    }
+
+    # --- Transport ---
+    switch ($netType) {
+        "tcp" { }
+        "ws" {
+            $wsPath = if ($q.ContainsKey("path") -and $q["path"]) { $q["path"] } else { "/" }
+            $maxEarlyData = 0
+            $earlyDataHeader = ""
+            if ($wsPath -match '^(.*?)([?&]ed=(\d+))(.*)$') {
+                $maxEarlyData = [int]$Matches[3]
+                $wsPath = ($Matches[1] + $Matches[4]) -replace '\?&', '?'
+                $wsPath = $wsPath.TrimEnd('?', '&')
+                if (-not $wsPath) { $wsPath = "/" }
+            }
+            if ($q.ContainsKey("ed") -and ($q["ed"] -match '^\d+$')) {
+                $maxEarlyData = [int]$q["ed"]
+            }
+            if ($q.ContainsKey("eh") -and $q["eh"]) {
+                $earlyDataHeader = $q["eh"]
+            } elseif ($maxEarlyData -gt 0) {
+                $earlyDataHeader = "Sec-WebSocket-Protocol"
+            }
+
+            $transport = [ordered]@{
+                type = "ws"
+                path = $wsPath
+            }
+            $wsHost = if ($q.ContainsKey("host") -and $q["host"]) { $q["host"] } elseif ($q.ContainsKey("sni") -and $q["sni"]) { $q["sni"] } else { "" }
+            if ($wsHost) {
+                $transport["headers"] = [ordered]@{ Host = $wsHost }
+            }
+            if ($maxEarlyData -gt 0) {
+                $transport["max_early_data"] = $maxEarlyData
+                $transport["early_data_header_name"] = $earlyDataHeader
+            }
+            $outbound["transport"] = $transport
+        }
+        "grpc" {
+            $svcName = if ($q.ContainsKey("servicename") -and $q["servicename"]) { $q["servicename"] } elseif ($q.ContainsKey("path") -and $q["path"]) { $q["path"].TrimStart('/') } else { "" }
+            $transport = [ordered]@{ type = "grpc" }
+            if ($svcName) { $transport["service_name"] = $svcName }
+            $outbound["transport"] = $transport
+        }
+        { $_ -in @("http", "h2") } {
+            $httpPath = if ($q.ContainsKey("path") -and $q["path"]) { $q["path"] } else { "/" }
+            $transport = [ordered]@{
+                type = "http"
+                path = $httpPath
+            }
+            if ($q.ContainsKey("host") -and $q["host"]) {
+                $transport["host"] = @($q["host"] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            }
+            $outbound["transport"] = $transport
+        }
+        "httpupgrade" {
+            $huPath = if ($q.ContainsKey("path") -and $q["path"]) { $q["path"] } else { "/" }
+            $transport = [ordered]@{
+                type = "httpupgrade"
+                path = $huPath
+            }
+            if ($q.ContainsKey("host") -and $q["host"]) {
+                $transport["host"] = $q["host"]
+            }
+            $outbound["transport"] = $transport
+        }
+        default {
+            throw "Unsupported VLESS transport type '$netType'."
+        }
+    }
+
+    # --- TLS / Reality / ECH ---
+    if ($security -in @("tls", "reality")) {
+        $sni = if ($q.ContainsKey("sni") -and $q["sni"]) {
+            Normalize-DomainOrHost $q["sni"]
+        } elseif ($q.ContainsKey("host") -and $q["host"]) {
+            Normalize-DomainOrHost (($q["host"] -split ',')[0])
+        } else {
+            $server
+        }
+
+        $fp = if ($q.ContainsKey("fp") -and $q["fp"]) { $q["fp"].ToLowerInvariant() } else { "chrome" }
+        $tls = [ordered]@{
+            enabled     = $true
+            server_name = $sni
+        }
+
+        if ($q.ContainsKey("alpn") -and $q["alpn"]) {
+            $alpnList = @($q["alpn"] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if ($alpnList.Count -gt 0) { $tls["alpn"] = $alpnList }
+        }
+
+        if ($fp -and $fp -ne "none") {
+            $tls["utls"] = [ordered]@{
+                enabled     = $true
+                fingerprint = $fp
+            }
+        }
+
+        if ($security -eq "reality") {
+            $pbk = if ($q.ContainsKey("pbk")) { $q["pbk"].Trim() } else { "" }
+            $sid = if ($q.ContainsKey("sid")) { $q["sid"].Trim() } else { "" }
+            if ([string]::IsNullOrWhiteSpace($pbk)) {
+                throw "VLESS Reality link is missing required 'pbk' (public key) parameter."
+            }
+            $tls["insecure"] = $false
+            $tls["reality"] = [ordered]@{
+                enabled    = $true
+                public_key = $pbk
+                short_id   = $sid
+            }
+        } else {
+            $allowInsecure = $false
+            if ($q.ContainsKey("allowinsecure") -and ($q["allowinsecure"] -in @("1", "true", "yes"))) { $allowInsecure = $true }
+            if ($q.ContainsKey("insecure") -and ($q["insecure"] -in @("1", "true", "yes"))) { $allowInsecure = $true }
+            if ($allowInsecure) {
+                $tls["insecure"] = $true
+            }
+        }
+
+        # Encrypted Client Hello (ECH)
+        if ($q.ContainsKey("ech") -and -not [string]::IsNullOrWhiteSpace($q["ech"])) {
+            $echVal = $q["ech"].Trim()
+            $echConfigB64 = $null
+            if ($echVal -in @("1", "true", "yes")) {
+                $echConfigB64 = Resolve-EchConfigFromDns -Domain $sni
+            } elseif ($echVal.Length -gt 16) {
+                $echConfigB64 = $echVal
+            }
+            if ($echConfigB64) {
+                $tls["ech"] = [ordered]@{
+                    enabled = $true
+                    config  = @("-----BEGIN ECH CONFIGS-----", $echConfigB64, "-----END ECH CONFIGS-----")
+                }
+            }
+        }
+
+        $outbound["tls"] = $tls
+    }
+
+    return [pscustomobject]@{
+        Outbound = $outbound
+        Server   = $server
+        Remark   = if ($fragment) { $fragment } else { $Tag }
+    }
+}
+
+function Extract-VlessLinksFromText([string]$RawText) {
+    if ([string]::IsNullOrWhiteSpace($RawText)) { return @() }
+    $trimmed = $RawText.Trim()
+
+    if ($trimmed -notmatch '(?i)vless://') {
+        $decoded = Decode-UrlSafeBase64 $trimmed
+        if ($decoded -match '(?i)vless://') {
+            $trimmed = $decoded
+        }
+    }
+
+    $links = @()
+    $matches = [regex]::Matches($trimmed, '(?i)vless://[^\s"'',;<>]+')
+    foreach ($m in $matches) {
+        $links += $m.Value.Trim()
+    }
+    return $links
+}
+
+function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
+    if (-not $VlessLinks -or $VlessLinks.Count -eq 0) {
+        throw "No valid vless:// links found to generate config.json."
+    }
+
+    $nodeOutbounds = @()
+    $nodeTags      = @()
+    $proxyDomains  = @()
+    $usedTags      = @{}
+
+    for ($i = 0; $i -lt $VlessLinks.Count; $i++) {
+        $baseTag = if ($VlessLinks.Count -eq 1) { "proxy" } else { "vless-$($i + 1)" }
+        $parsed  = Convert-VlessUriToOutbound -UriString $VlessLinks[$i] -Tag $baseTag
+
+        if ($VlessLinks.Count -gt 1 -and -not [string]::IsNullOrWhiteSpace($parsed.Remark)) {
+            $cleanRemark = ($parsed.Remark -replace '[^\w\-\.\(\)\[\] ]', '').Trim()
+            if ($cleanRemark.Length -gt 36) { $cleanRemark = $cleanRemark.Substring(0, 36).Trim() }
+            if ($cleanRemark -and ($cleanRemark -notin @("proxy", "auto", "direct", "block"))) {
+                $candidateTag = $cleanRemark
+                $suffix = 2
+                while ($usedTags.ContainsKey($candidateTag.ToLowerInvariant())) {
+                    $candidateTag = "$cleanRemark ($suffix)"
+                    $suffix++
+                }
+                $parsed.Outbound["tag"] = $candidateTag
+            }
+        }
+
+        $finalTag = $parsed.Outbound["tag"]
+        $usedTags[$finalTag.ToLowerInvariant()] = $true
+        $nodeOutbounds += $parsed.Outbound
+        $nodeTags      += $finalTag
+
+        $ipTest = $null
+        if (-not [System.Net.IPAddress]::TryParse($parsed.Server, [ref]$ipTest)) {
+            if ($proxyDomains -notcontains $parsed.Server) {
+                $proxyDomains += $parsed.Server
+            }
+        }
+    }
+
+    $outbounds = @()
+    if ($nodeOutbounds.Count -gt 1) {
+        $selectorTags = @("auto") + $nodeTags
+        $outbounds += [ordered]@{
+            type      = "selector"
+            tag       = "proxy"
+            outbounds = $selectorTags
+            default   = "auto"
+        }
+        $outbounds += [ordered]@{
+            type      = "urltest"
+            tag       = "auto"
+            outbounds = $nodeTags
+            url       = "https://www.gstatic.com/generate_204"
+            interval  = "3m"
+            tolerance = 50
+        }
+    }
+    $outbounds += $nodeOutbounds
+    $outbounds += [ordered]@{
+        type = "direct"
+        tag  = "direct"
+    }
+
+    $bypass = Get-BypassConfig
+    $lists  = Build-BypassRuleLists $bypass
+
+    # 3-Tier Leak-Free DNS: bootstrap_dns + direct_dns for proxy servers & bypass rules, remote_dns over proxy
+    $dnsRules = @()
+    if ($proxyDomains.Count -gt 0) {
+        $dnsRules += [ordered]@{
+            domain = $proxyDomains
+            server = "direct_dns"
+        }
+    }
+    if ($lists.HasDomains) {
+        $domDns = [ordered]@{
+            _managed_by = "singbox-installer-bypass"
+            server      = "direct_dns"
+        }
+        if ($lists.ExactDomains.Count -gt 0)  { $domDns["domain"]        = $lists.ExactDomains }
+        if ($lists.SuffixDomains.Count -gt 0) { $domDns["domain_suffix"] = $lists.SuffixDomains }
+        $dnsRules += $domDns
+    }
+    if ($lists.HasApps) {
+        $appDns = [ordered]@{
+            _managed_by = "singbox-installer-bypass"
+            server      = "direct_dns"
+        }
+        if ($lists.ProcNames.Count -gt 0) { $appDns["process_name"] = $lists.ProcNames }
+        if ($lists.ProcPaths.Count -gt 0) { $appDns["process_path"] = $lists.ProcPaths }
+        $dnsRules += $appDns
+    }
+
+    $routeRules = @(
+        [ordered]@{
+            network = @("udp")
+            port    = @(135, 137, 138, 139, 5353)
+            action  = "reject"
+        },
+        [ordered]@{
+            ip_cidr = @("224.0.0.0/3", "ff00::/8")
+            action  = "reject"
+        },
+        [ordered]@{
+            ip_cidr = @("172.18.0.1/32")
+            action  = "reject"
+            method  = "drop"
+        },
+        [ordered]@{
+            port         = @(53)
+            action       = "hijack-dns"
+            process_name = @("sing-box.exe")
+        },
+        [ordered]@{
+            outbound     = "direct"
+            process_name = @("sing-box.exe")
+        },
+        [ordered]@{
+            action = "sniff"
+        },
+        [ordered]@{
+            type   = "logical"
+            mode   = "or"
+            rules  = @(
+                [ordered]@{ port     = @(53) },
+                [ordered]@{ protocol = @("dns") }
+            )
+            action = "hijack-dns"
+        },
+        [ordered]@{
+            outbound      = "direct"
+            ip_is_private = $true
+        }
+    )
+
+    if ($lists.HasDomains) {
+        $domRoute = [ordered]@{
+            _managed_by = "singbox-installer-bypass"
+            outbound    = "direct"
+        }
+        if ($lists.ExactDomains.Count -gt 0)  { $domRoute["domain"]        = $lists.ExactDomains }
+        if ($lists.SuffixDomains.Count -gt 0) { $domRoute["domain_suffix"] = $lists.SuffixDomains }
+        $routeRules += $domRoute
+    }
+    if ($lists.HasApps) {
+        $appRoute = [ordered]@{
+            _managed_by = "singbox-installer-bypass"
+            outbound    = "direct"
+        }
+        if ($lists.ProcNames.Count -gt 0) { $appRoute["process_name"] = $lists.ProcNames }
+        if ($lists.ProcPaths.Count -gt 0) { $appRoute["process_path"] = $lists.ProcPaths }
+        $routeRules += $appRoute
+    }
+
+    $configObj = [ordered]@{
+        log = [ordered]@{
+            level     = "warn"
+            timestamp = $true
+        }
+        dns = [ordered]@{
+            servers = @(
+                [ordered]@{
+                    type   = "udp"
+                    tag    = "bootstrap_dns"
+                    server = "1.1.1.1"
+                },
+                [ordered]@{
+                    type            = "https"
+                    tag             = "direct_dns"
+                    server          = "1.1.1.1"
+                    path            = "/dns-query"
+                    domain_resolver = "bootstrap_dns"
+                },
+                [ordered]@{
+                    type            = "https"
+                    tag             = "remote_dns"
+                    server          = "dns.google"
+                    path            = "/dns-query"
+                    domain_resolver = "bootstrap_dns"
+                    detour          = "proxy"
+                }
+            )
+            rules    = $dnsRules
+            final    = "remote_dns"
+            strategy = "prefer_ipv4"
+        }
+        inbounds = @(
+            [ordered]@{
+                type                     = "tun"
+                tag                      = "singbox_tun"
+                interface_name           = "singbox_tun"
+                address                  = @("172.18.0.1/30")
+                auto_route               = $true
+                strict_route             = $true
+                stack                    = "system"
+                endpoint_independent_nat = $true
+            }
+        )
+        outbounds = $outbounds
+        route = [ordered]@{
+            auto_detect_interface   = $true
+            default_domain_resolver = "direct_dns"
+            rules                   = $routeRules
+            final                   = "proxy"
+        }
+    }
+
+    return ($configObj | ConvertTo-Json -Depth 12)
+}
+
 # ==============================================================================
 # Manager Script Lifecycle: CLI Shim, Metadata, Multi-Source Update & Hot-Reload
 # ==============================================================================
@@ -340,7 +1350,7 @@ function Get-RunnerState {
 function Get-ScriptVersionFromFile([string]$FilePath) {
     if (-not (Test-Path $FilePath)) { return $null }
     try {
-        $head = (Get-Content -Path $FilePath -TotalCount 45 -ErrorAction SilentlyContinue) -join "`n"
+        $head = (Get-Content -Path $FilePath -TotalCount 65 -ErrorAction SilentlyContinue) -join "`n"
         if ($head -match '\$ScriptVersion\s*=\s*"([^"]+)"') {
             return $Matches[1]
         }
@@ -365,7 +1375,6 @@ function Get-ScriptMetadata {
             if ($saved.source)    { $meta.source    = "$($saved.source)" }
             if ($saved.updatedAt) { $meta.updatedAt = "$($saved.updatedAt)" }
             if ($saved.sha256 -and $installedSha -and ($saved.sha256 -ne $installedSha)) {
-                # Local file was edited or replaced outside Update-ManagerScript
                 $meta.commitSha = ""
                 $meta.source    = "local-modified"
             }
@@ -403,7 +1412,6 @@ function Ensure-CliWrapperAndPath {
     $legacyShim = Join-Path $InstallDir "singbox.cmd"
     if (Test-Path $legacyShim) { Remove-Item $legacyShim -Force -ErrorAction SilentlyContinue }
 
-    # Smart wrapper: no args -> local manager script (with remote fallback); with args -> native sing-box.exe
     $cmdShim = Join-Path $binDir "sing-box.cmd"
     $shimContent = @"
 @echo off
@@ -474,7 +1482,6 @@ function Install-StagedManagerScript {
         throw "Downloaded script is unexpectedly small ($fileSize bytes); aborting update."
     }
 
-    # Normalize BOM + CRLF before syntax check and hashing
     $rawText = (Get-Content -Path $StagedPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
     if ($rawText -match "(?i)^\s*(<!DOCTYPE|<html|\{)") {
         throw "Remote source returned non-PowerShell content (HTML/JSON) instead of install.ps1."
@@ -482,7 +1489,6 @@ function Install-StagedManagerScript {
     $normalizedText = ($rawText -replace "`r?`n", "`r`n")
     [System.IO.File]::WriteAllText($StagedPath, $normalizedText, (New-Object System.Text.UTF8Encoding($false)))
 
-    # Validate full AST syntax before touching installed script
     Test-PowerShellSyntax $StagedPath
 
     $newHash = (Get-FileHash -Path $StagedPath -Algorithm SHA256).Hash
@@ -555,7 +1561,6 @@ function Update-ManagerScript {
         $commitSha = ""
         $targetRef = $spec.Ref
 
-        # Step 1: Resolve exact HEAD commit SHA via GitHub REST API (zero CDN staleness, no query strings needed)
         try {
             $commitApi = "https://api.github.com/repos/$($spec.Owner)/$($spec.Repo)/commits/$($spec.Ref)"
             $commitObj = Invoke-SafeRestMethod -Uri $commitApi -TimeoutSec 12
@@ -567,7 +1572,6 @@ function Update-ManagerScript {
             $errors += "GitHub commits API: $_"
         }
 
-        # Step 2: Try commit-pinned raw.githubusercontent.com (immutable URL, zero query params)
         $rawPinnedUrl = "https://raw.githubusercontent.com/$($spec.Owner)/$($spec.Repo)/$targetRef/$($spec.Path)"
         try {
             $null = Invoke-SafeWebRequest -Uri $rawPinnedUrl -OutFile $staged -TimeoutSec 15
@@ -577,7 +1581,6 @@ function Update-ManagerScript {
             if (Test-Path $staged) { Remove-Item $staged -Force -ErrorAction SilentlyContinue }
         }
 
-        # Step 3: Fallback to github.com/raw/<ref>/<path>
         $ghWebRawUrl = "https://github.com/$($spec.Owner)/$($spec.Repo)/raw/$targetRef/$($spec.Path)"
         try {
             $null = Invoke-SafeWebRequest -Uri $ghWebRawUrl -OutFile $staged -TimeoutSec 15
@@ -587,7 +1590,6 @@ function Update-ManagerScript {
             if (Test-Path $staged) { Remove-Item $staged -Force -ErrorAction SilentlyContinue }
         }
 
-        # Step 4: Fallback to GitHub Contents API Base64 payload (works even when only api.github.com is reachable)
         try {
             $contentsApi = "https://api.github.com/repos/$($spec.Owner)/$($spec.Repo)/contents/$($spec.Path)"
             $contentObj = Invoke-SafeRestMethod -Uri $contentsApi -TimeoutSec 15
@@ -605,7 +1607,6 @@ function Update-ManagerScript {
 
         throw "All GitHub script update sources failed:`n  - $($errors -join "`n  - ")"
     } else {
-        # Custom non-GitHub HTTPS -ScriptUrl
         $noCacheHeaders = @{
             "User-Agent"    = "sing-box-installer"
             "Cache-Control" = "no-cache"
@@ -707,7 +1708,6 @@ function Install-SingBoxBinary {
     $extractedExe = Get-ChildItem -Path $extractDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
     if (-not $extractedExe) { throw "sing-box.exe not found inside archive." }
 
-    # Stop running core before swapping binary & preserve previous binary for rollback
     Stop-RunnerCleanly
     if (Test-Path $ExePath) {
         Copy-Item -Path $ExePath -Destination $BackupExe -Force
@@ -737,7 +1737,6 @@ function Test-SingBoxConfigFile([string]$PathToCheck) {
         throw "Configuration validation failed:`n$($output -join "`n")"
     }
 
-    # Security posture checks on parsed JSON
     try {
         $cfgObj = Get-Content $PathToCheck -Raw | ConvertFrom-Json -ErrorAction Stop
         if ($cfgObj.experimental -and $cfgObj.experimental.clash_api) {
@@ -768,22 +1767,51 @@ function Stage-And-InstallConfig([string]$SourceInput) {
     $trimmedInput = $SourceInput.Trim()
 
     if ($trimmedInput -match "(?i)^http://") {
-        throw "Security error: Plaintext HTTP URLs are blocked. Use HTTPS or a local file path."
+        throw "Security error: Plaintext HTTP URLs are blocked. Use HTTPS, a local file path, or vless:// link(s)."
+    } elseif ($trimmedInput -match "(?i)^vless://") {
+        $vlessLinks = Extract-VlessLinksFromText $trimmedInput
+        Write-Info "Compiling $($vlessLinks.Count) vless:// link(s) into hardened TUN + 3-tier DNS config.json..."
+        $compiledJson = Build-SingBoxConfigFromVless -VlessLinks $vlessLinks
+        [System.IO.File]::WriteAllText($stagedConfig, $compiledJson, (New-Object System.Text.UTF8Encoding($false)))
     } elseif (Test-ValidHttpsUri $trimmedInput) {
-        Write-Info "Downloading config.json over HTTPS..."
-        $null = Invoke-SafeWebRequest -Uri $trimmedInput -OutFile $stagedConfig -Headers @{ "User-Agent" = "sing-box" } -TimeoutSec 20
-        $firstSnippet = (Get-Content -Path $stagedConfig -TotalCount 5 -ErrorAction SilentlyContinue) -join "`n"
-        if ($firstSnippet -match "(?i)^\s*(<!DOCTYPE|<html)") {
-            throw "Remote URL returned an HTML webpage instead of a JSON config file."
+        Write-Info "Downloading config or subscription over HTTPS..."
+        $rawDownload = Join-Path $TempDir "download.staged.raw"
+        $null = Invoke-SafeWebRequest -Uri $trimmedInput -OutFile $rawDownload -Headers @{ "User-Agent" = "sing-box" } -TimeoutSec 20
+        $rawBody = (Get-Content -Path $rawDownload -Raw -Encoding UTF8 -ErrorAction SilentlyContinue).TrimStart([char]0xFEFF)
+        if ($rawBody -match "(?i)^\s*(<!DOCTYPE|<html)") {
+            throw "Remote URL returned an HTML webpage instead of a JSON config or vless:// subscription."
+        }
+        if ($rawBody -match "^\s*\{") {
+            [System.IO.File]::WriteAllText($stagedConfig, $rawBody, (New-Object System.Text.UTF8Encoding($false)))
+            Apply-BypassRulesToConfigFile -ConfigFilePath $stagedConfig
+        } else {
+            $vlessLinks = Extract-VlessLinksFromText $rawBody
+            if ($vlessLinks.Count -eq 0) {
+                throw "Remote URL did not return valid sing-box JSON or any vless:// links."
+            }
+            Write-Info "Decoded $($vlessLinks.Count) vless:// node(s) from subscription URL; compiling config.json..."
+            $compiledJson = Build-SingBoxConfigFromVless -VlessLinks $vlessLinks
+            [System.IO.File]::WriteAllText($stagedConfig, $compiledJson, (New-Object System.Text.UTF8Encoding($false)))
         }
         $isRemote = $true
     } elseif (Test-Path $trimmedInput) {
-        Copy-Item -Path $trimmedInput -Destination $stagedConfig -Force
+        $fileBody = (Get-Content -Path $trimmedInput -Raw -Encoding UTF8 -ErrorAction SilentlyContinue).TrimStart([char]0xFEFF)
+        if ($fileBody -match "^\s*\{") {
+            Copy-Item -Path $trimmedInput -Destination $stagedConfig -Force
+            Apply-BypassRulesToConfigFile -ConfigFilePath $stagedConfig
+        } else {
+            $vlessLinks = Extract-VlessLinksFromText $fileBody
+            if ($vlessLinks.Count -eq 0) {
+                throw "File '$trimmedInput' is neither valid JSON nor a vless:// link list."
+            }
+            Write-Info "Compiled $($vlessLinks.Count) vless:// link(s) from $trimmedInput into config.json..."
+            $compiledJson = Build-SingBoxConfigFromVless -VlessLinks $vlessLinks
+            [System.IO.File]::WriteAllText($stagedConfig, $compiledJson, (New-Object System.Text.UTF8Encoding($false)))
+        }
     } else {
-        throw "Config source not found (expected existing file path or valid https:// URL): $trimmedInput"
+        throw "Config source not found (expected existing file path, valid https:// URL, or vless:// link): $trimmedInput"
     }
 
-    # Validate before overwriting any existing working config.json
     Test-SingBoxConfigFile $stagedConfig
 
     if (Test-Path $TargetConfig) {
@@ -832,7 +1860,6 @@ function Register-SingBoxTask {
 
     Write-Info "Registering native Windows Scheduled Task '$ServiceName' (SYSTEM @ Boot)..."
 
-    # cmd.exe /c forwards sing-box.exe exit codes for crash recovery while capturing stdout/stderr to sing-box.log
     $cmdArgs = "/c `"`"$ExePath`" run -c `"$TargetConfig`" -D `"$InstallDir`" >> `"$LogFile`" 2>&1`""
     $taskAction  = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $cmdArgs -WorkingDirectory $InstallDir
     $taskTrigger = New-ScheduledTaskTrigger -AtStartup
@@ -848,7 +1875,6 @@ function Register-SingBoxTask {
 
     Register-ScheduledTask -TaskName $ServiceName -Action $taskAction -Trigger $taskTrigger -Principal $principal -Settings $settings | Out-Null
 
-    # Scope firewall rule to Private & Domain profiles (exclude Public Wi-Fi)
     $existingRule = Get-NetFirewallRule -DisplayName "sing-box Core" -ErrorAction SilentlyContinue
     if ($existingRule) {
         Set-NetFirewallRule -DisplayName "sing-box Core" -Program $ExePath -Profile Private,Domain -Action Allow | Out-Null
@@ -874,7 +1900,6 @@ function Stop-RunnerCleanly {
         Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
     }
 
-    # Wait briefly for graceful TUN interface release
     $deadline = (Get-Date).AddSeconds(3)
     while ((Get-Date) -lt $deadline) {
         $running = Get-CimInstance Win32_Process -Filter "Name = 'sing-box.exe'" -ErrorAction SilentlyContinue |
@@ -883,7 +1908,6 @@ function Stop-RunnerCleanly {
         Start-Sleep -Milliseconds 250
     }
 
-    # Force-terminate any lingering sing-box.exe or wrapper cmd.exe from InstallDir
     Get-CimInstance Win32_Process -Filter "Name = 'sing-box.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($ExePath, [System.StringComparison]::OrdinalIgnoreCase) } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -909,7 +1933,6 @@ function Start-And-VerifyRunner {
     }
     Start-ScheduledTask -TaskName $ServiceName
 
-    # Poll up to 2.5s to accommodate Wintun/rule-set startup while catching immediate crashes
     $state = "Stopped"
     for ($i = 0; $i -lt 5; $i++) {
         Start-Sleep -Milliseconds 500
@@ -986,12 +2009,46 @@ function Test-ProxyConnectivity {
 function Invoke-ConfigRefresh {
     $savedUrl = Get-SavedConfigSourceUrl
     if (-not $savedUrl) {
-        throw "No remote HTTPS config URL saved. Install or configure from an HTTPS URL first."
+        throw "No remote HTTPS config or subscription URL saved. Install or import from an HTTPS URL first."
     }
     Write-Info "Refreshing config.json from saved HTTPS URL..."
     Stage-And-InstallConfig $savedUrl
     Stop-RunnerCleanly
     Start-And-VerifyRunner
+}
+
+function Invoke-VlessImportInteractive {
+    Write-Host ""
+    Write-Host "Paste one or more vless:// links (or an https:// Base64 subscription URL)." -ForegroundColor Cyan
+    Write-Host "Press Enter on an empty line when finished:" -ForegroundColor DarkGray
+
+    $lines = @()
+    while ($true) {
+        $line = Read-Host
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            if ($lines.Count -gt 0) { break }
+            Write-Info "Import cancelled."
+            return
+        }
+        $lines += $line.Trim().Trim('"')
+    }
+
+    $joinedInput = $lines -join "`n"
+    if (-not (Test-Path $ExePath)) {
+        Write-Info "sing-box core is not installed yet; installing core and registering task..."
+        $selectedChan = Resolve-ChannelInteractive
+        $null = Invoke-Action -SelectedAction "install" -SelectedConfig $joinedInput -SelectedChannel $selectedChan
+    } else {
+        Stage-And-InstallConfig $joinedInput
+        if (Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue) {
+            Stop-RunnerCleanly
+            Start-And-VerifyRunner
+        } else {
+            Register-SingBoxTask
+            $null = Sync-LocalScriptToInstallDir
+            Start-And-VerifyRunner
+        }
+    }
 }
 
 function Invoke-RollbackInteractive([string]$TargetMode = "") {
@@ -1150,11 +2207,11 @@ function Resolve-ConfigInteractive([string]$ProvidedPath) {
 
     Write-Host ""
     if ($detected) {
-        $inputPath = Read-Host "Enter path or HTTPS URL to config.json [Press Enter for: $detected]"
+        $inputPath = Read-Host "Enter config.json path, HTTPS URL, or vless:// link [Press Enter for: $detected]"
         if ([string]::IsNullOrWhiteSpace($inputPath)) { return $detected }
         return $inputPath.Trim('"')
     } else {
-        $inputPath = Read-Host "Enter path or HTTPS URL to config.json (leave blank to install binaries only)"
+        $inputPath = Read-Host "Enter config.json path, HTTPS URL, or vless:// link (blank for binaries only)"
         return $inputPath.Trim('"')
     }
 }
@@ -1215,6 +2272,10 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
         "install" {
             New-Item -ItemType Directory -Path $InstallDir, $LogDir -Force | Out-Null
 
+            if (($BypassDomains -and $BypassDomains.Count -gt 0) -or ($BypassApps -and $BypassApps.Count -gt 0)) {
+                $null = Add-BypassEntries -DomainsToAdd $BypassDomains -AppsToAdd $BypassApps
+            }
+
             Install-SingBoxBinary -Channel $SelectedChannel | Out-Null
 
             if ($SelectedConfig) {
@@ -1229,8 +2290,58 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 Test-SingBoxConfigFile $TargetConfig
                 Start-And-VerifyRunner
             } else {
-                Write-Warn "No config.json supplied. Place it at $TargetConfig and run Restart."
+                Write-Warn "No config.json supplied. Place it at $TargetConfig or import a vless:// link."
             }
+        }
+
+        "import-vless" {
+            $importSource = if ($VlessUrl) { $VlessUrl } else { $SelectedConfig }
+            if ([string]::IsNullOrWhiteSpace($importSource)) {
+                throw "Provide -VlessUrl or -ConfigPath with a vless:// link or Base64 subscription URL."
+            }
+            if (($BypassDomains -and $BypassDomains.Count -gt 0) -or ($BypassApps -and $BypassApps.Count -gt 0)) {
+                $null = Add-BypassEntries -DomainsToAdd $BypassDomains -AppsToAdd $BypassApps
+            }
+            if (-not (Test-Path $ExePath)) {
+                Invoke-Action -SelectedAction "install" -SelectedConfig $importSource -SelectedChannel $SelectedChannel | Out-Null
+                return
+            }
+            Stage-And-InstallConfig $importSource
+            if (-not (Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue)) {
+                Register-SingBoxTask
+                $null = Sync-LocalScriptToInstallDir
+            } else {
+                Stop-RunnerCleanly
+            }
+            Start-And-VerifyRunner
+        }
+
+        "add-bypass" {
+            if ((-not $BypassDomains -or $BypassDomains.Count -eq 0) -and (-not $BypassApps -or $BypassApps.Count -eq 0)) {
+                throw "Specify -BypassDomains and/or -BypassApps to add."
+            }
+            $saved = Add-BypassEntries -DomainsToAdd $BypassDomains -AppsToAdd $BypassApps
+            Write-Ok "Saved bypass rules ($($saved.Domains.Count) domain(s), $($saved.Apps.Count) app(s))."
+            if (Test-Path $TargetConfig) {
+                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+            }
+            Show-BypassSummary
+        }
+
+        "remove-bypass" {
+            if ((-not $BypassDomains -or $BypassDomains.Count -eq 0) -and (-not $BypassApps -or $BypassApps.Count -eq 0)) {
+                throw "Specify -BypassDomains and/or -BypassApps to remove."
+            }
+            $saved = Remove-BypassEntries -DomainsToRemove $BypassDomains -AppsToRemove $BypassApps
+            Write-Ok "Updated bypass rules ($($saved.Domains.Count) domain(s), $($saved.Apps.Count) app(s) remaining)."
+            if (Test-Path $TargetConfig) {
+                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+            }
+            Show-BypassSummary
+        }
+
+        "list-bypass" {
+            Show-BypassSummary
         }
 
         "update-script" {
@@ -1340,6 +2451,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             $updTask = Get-ScheduledTask -TaskName $UpdateTaskName -ErrorAction SilentlyContinue
             $rstTask = Get-ScheduledTask -TaskName $RestartTaskName -ErrorAction SilentlyContinue
             $savedUrl = Get-SavedConfigSourceUrl
+            $bypass = Get-BypassConfig
             Write-Host ""
             if ($state -eq "Not Installed") {
                 Write-Warn "Scheduled Task '$ServiceName' is not installed."
@@ -1355,11 +2467,12 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 Write-Host "  Task         : $ServiceName [$state] (Native Scheduled Task)" -ForegroundColor $color
                 Write-Host "  Core         : $verLabel ($chan)"
                 Write-Host "  Script       : v$($sMeta.version)$sCommitNote ($($sMeta.source))"
+                Write-Host "  Proxy Bypass : $($bypass.Domains.Count) domain(s), $($bypass.Apps.Count) application(s)"
                 Write-Host "  Auto-Update  : $autoUpd"
                 Write-Host "  Auto-Restart : $autoRst"
                 Write-Host "  Config       : $TargetConfig"
                 if ($savedUrl) {
-                    Write-Host "  Config URL   : $savedUrl"
+                    Write-Host "  Source URL   : $savedUrl"
                 }
                 Write-Host "  Logs         : $LogFile"
             }
@@ -1394,9 +2507,9 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 try {
     if ($Action) {
         $chan = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
-        $null = Invoke-Action -SelectedAction $Action -SelectedConfig $ConfigPath -SelectedChannel $chan
+        $cfgOrUrl = if ($VlessUrl) { $VlessUrl } else { $ConfigPath }
+        $null = Invoke-Action -SelectedAction $Action -SelectedConfig $cfgOrUrl -SelectedChannel $chan
     } else {
-        # Sync local script & CLI wrapper when launched from a cloned repo / Downloads folder
         $null = Sync-LocalScriptToInstallDir
 
         while ($true) {
@@ -1406,35 +2519,39 @@ try {
                 $ver = Get-InstalledSingBoxVersion
                 $chan = Get-ReleaseChannel
                 $sMeta = Get-ScriptMetadata
+                $bypass = Get-BypassConfig
                 $verSuffix = if ($ver) { " | Core: v$ver ($chan) | Script: v$($sMeta.version)" } else { " | Channel: $chan | Script: v$($sMeta.version)" }
                 $updTask = Get-ScheduledTask -TaskName $UpdateTaskName -ErrorAction SilentlyContinue
                 $autoLabel = if ($updTask) { "ON" } else { "OFF" }
                 $rstTask = Get-ScheduledTask -TaskName $RestartTaskName -ErrorAction SilentlyContinue
                 $restartLabel = if ($rstTask) { "ON" } else { "OFF" }
                 $hasRemoteUrl = $null -ne (Get-SavedConfigSourceUrl)
+                $bypassBadge = "$($bypass.Domains.Count) domains, $($bypass.Apps.Count) apps"
 
                 Write-Host "==========================================================" -ForegroundColor Cyan
                 Write-Host "   sing-box Windows Manager (Native Scheduled Task)       " -ForegroundColor Cyan
                 Write-Host "   Status: $statusLabel$verSuffix" -ForegroundColor White
                 Write-Host "==========================================================" -ForegroundColor Cyan
                 Write-Host "  [1] Install / Reconfigure Background Task"
-                Write-Host "  [2] Update Manager Script & sing-box Core ($chan)"
-                Write-Host "  [3] Switch Release Channel [Stable <-> Pre-Release]"
-                Write-Host "  [4] Validate Config & Restart Task"
-                Write-Host "  [5] Start / Stop Task"
-                Write-Host "  [6] Edit config.json (with Auto-Validation)"
+                Write-Host "  [2] Import vless:// Link(s) or Subscription URL"
+                Write-Host "  [3] Update Manager Script & sing-box Core ($chan)"
+                Write-Host "  [4] Switch Release Channel [Stable <-> Pre-Release]"
+                Write-Host "  [5] Validate Config & Restart Task"
+                Write-Host "  [6] Start / Stop Task"
+                Write-Host "  [7] Edit config.json (with Auto-Validation)"
                 if ($hasRemoteUrl) {
-                    Write-Host "  [7] Refresh Config from Saved HTTPS URL"
+                    Write-Host "  [8] Refresh Config / Subscription from Saved HTTPS URL"
                 } else {
-                    Write-Host "  [7] Refresh Config from Saved URL (none)" -ForegroundColor DarkGray
+                    Write-Host "  [8] Refresh Config / Subscription from Saved URL (none)" -ForegroundColor DarkGray
                 }
-                Write-Host "  [8] Rollback Previous Config / Core / Script Backup"
-                Write-Host "  [9] Test Proxy Connectivity & Exit IP"
-                Write-Host " [10] Show Status & Details"
-                Write-Host " [11] View Logs (Recent / Errors / Live Tail)"
-                Write-Host " [12] Toggle Weekly Auto-Update [Currently: $autoLabel]"
-                Write-Host " [13] Toggle 6-Hour Auto-Restart [Currently: $restartLabel]"
-                Write-Host " [14] Uninstall & Clean Up"
+                Write-Host "  [9] Manage Proxy Bypass ($bypassBadge)"
+                Write-Host " [10] Rollback Previous Config / Core / Script Backup"
+                Write-Host " [11] Test Proxy Connectivity & Exit IP"
+                Write-Host " [12] Show Status & Details"
+                Write-Host " [13] View Logs (Recent / Errors / Live Tail)"
+                Write-Host " [14] Toggle Weekly Auto-Update [Currently: $autoLabel]"
+                Write-Host " [15] Toggle 6-Hour Auto-Restart [Currently: $restartLabel]"
+                Write-Host " [16] Uninstall & Clean Up"
                 Write-Host "  [0] Exit"
                 Write-Host "==========================================================" -ForegroundColor Cyan
 
@@ -1442,10 +2559,11 @@ try {
                 switch ($choice) {
                     "1" {
                         $selectedChan = Resolve-ChannelInteractive
-                        $cfg = Resolve-ConfigInteractive -ProvidedPath $ConfigPath
+                        $cfg = Resolve-ConfigInteractive -ProvidedPath $(if ($VlessUrl) { $VlessUrl } else { $ConfigPath })
                         $null = Invoke-Action -SelectedAction "install" -SelectedConfig $cfg -SelectedChannel $selectedChan
                     }
-                    "2" {
+                    "2" { Invoke-VlessImportInteractive }
+                    "3" {
                         Write-Host ""
                         Write-Host "Update Target:" -ForegroundColor Cyan
                         Write-Host "  [1] Both Manager Script & sing-box Core [Default]"
@@ -1463,29 +2581,30 @@ try {
                             return
                         }
                     }
-                    "3" { Switch-ChannelAndUpdate }
-                    "4" { $null = Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
-                    "5" {
+                    "4" { Switch-ChannelAndUpdate }
+                    "5" { $null = Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
+                    "6" {
                         $state = Get-RunnerState
                         if ($state -eq "Not Installed") { Write-Warn "Task is not installed." }
                         elseif ($state -eq "Running") { $null = Invoke-Action -SelectedAction "stop" -SelectedConfig "" }
                         else { $null = Invoke-Action -SelectedAction "start" -SelectedConfig "" }
                     }
-                    "6" { $null = Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
-                    "7" { Invoke-ConfigRefresh }
-                    "8" {
+                    "7" { $null = Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
+                    "8" { Invoke-ConfigRefresh }
+                    "9" { Manage-BypassInteractive }
+                    "10" {
                         $rbResult = Invoke-RollbackInteractive
                         if ($rbResult -eq "script-reloaded") {
                             Restart-ManagerScript
                             return
                         }
                     }
-                    "9" { Test-ProxyConnectivity }
-                    "10" { $null = Invoke-Action -SelectedAction "status" -SelectedConfig "" }
-                    "11" { Show-LogView }
-                    "12" { Toggle-AutoUpdateTask }
-                    "13" { Toggle-AutoRestartTask }
-                    "14" {
+                    "11" { Test-ProxyConnectivity }
+                    "12" { $null = Invoke-Action -SelectedAction "status" -SelectedConfig "" }
+                    "13" { Show-LogView }
+                    "14" { Toggle-AutoUpdateTask }
+                    "15" { Toggle-AutoRestartTask }
+                    "16" {
                         $confirm = Read-Host "Type YES to completely remove sing-box"
                         if ($confirm -eq "YES") { $null = Invoke-Action -SelectedAction "uninstall" -SelectedConfig "" }
                     }
