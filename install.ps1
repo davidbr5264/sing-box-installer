@@ -51,7 +51,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.2"
+$ScriptVersion      = "2.3.3"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -1655,22 +1655,64 @@ function Rotate-LogIfNeeded {
     }
 }
 
+function Get-ConfiguredTunInterfaceNames {
+    $names = @("singbox_tun")
+    try {
+        if (Test-Path $TargetConfig) {
+            $cfgObj = Get-Content -Path $TargetConfig -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            if ($cfgObj.inbounds) {
+                foreach ($inb in $cfgObj.inbounds) {
+                    if ($inb.type -eq "tun" -and $inb.interface_name -and ($names -notcontains $inb.interface_name)) {
+                        $names += "$($inb.interface_name)"
+                    }
+                }
+            }
+        }
+    } catch {}
+    return $names
+}
+
+function Clear-OrphanedTunAdapters {
+    if (Get-Process -Name "sing-box" -ErrorAction SilentlyContinue) { return }
+    $tunNames = Get-ConfiguredTunInterfaceNames
+
+    foreach ($ifName in $tunNames) {
+        $adapter = Get-NetAdapter -Name $ifName -ErrorAction SilentlyContinue
+        if (-not $adapter) { continue }
+
+        Write-Info "Releasing orphaned TUN adapter '$ifName'..."
+        Disable-NetAdapter -Name $ifName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+        if ($adapter.InterfaceDescription) {
+            Get-PnpDevice -Class Net -ErrorAction SilentlyContinue |
+                Where-Object { $_.FriendlyName -eq $adapter.InterfaceDescription -or $_.InstanceId -like "*WINTUN*" } |
+                ForEach-Object { & pnputil.exe /remove-device "$($_.InstanceId)" 2>$null | Out-Null }
+        }
+
+        $tunDeadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $tunDeadline) {
+            if (-not (Get-NetAdapter -Name $ifName -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
 function Stop-RunnerCleanly {
     $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
     if ($task -and $task.State -eq "Running") { Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue }
 
-    $deadline = (Get-Date).AddSeconds(3)
+    $deadline = (Get-Date).AddSeconds(4)
     while ((Get-Date) -lt $deadline) {
-        if ((Get-SingBoxProcesses).Count -eq 0) { break }
+        if (-not (Get-Process -Name "sing-box" -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 250
     }
 
-    Get-SingBoxProcesses | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-Process -Name "sing-box" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$ExePath*") } |
+        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*sing-box.exe*") } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
     Start-Sleep -Milliseconds 300
+    Clear-OrphanedTunAdapters
 }
 
 function Invoke-RuntimeStartupProbe {
@@ -1689,6 +1731,8 @@ function Invoke-RuntimeStartupProbe {
         $exited = $proc.WaitForExit(3000)
         if (-not $exited) {
             try { $proc.Kill() } catch {}
+            Start-Sleep -Milliseconds 300
+            Clear-OrphanedTunAdapters
             Write-Warn "Foreground probe stayed alive for 3s. Re-register the task via [1] Install / Reconfigure Background Task."
             return
         }
@@ -1710,6 +1754,7 @@ function Start-And-VerifyRunner {
     $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
     if (-not $task) { throw "Scheduled Task '$ServiceName' is not registered. Run Install first." }
 
+    Clear-OrphanedTunAdapters
     Rotate-LogIfNeeded
     $logLinesBefore = if (Test-Path $LogFile) { @(Get-Content $LogFile -ErrorAction SilentlyContinue).Count } else { 0 }
 
