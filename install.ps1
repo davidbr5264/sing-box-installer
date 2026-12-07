@@ -51,7 +51,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.1"
+$ScriptVersion      = "2.3.2"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -1673,11 +1673,46 @@ function Stop-RunnerCleanly {
     Start-Sleep -Milliseconds 300
 }
 
+function Invoke-RuntimeStartupProbe {
+    Write-Info "Running direct 3-second foreground probe to capture startup error..."
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName               = $ExePath
+        $psi.Arguments              = "run -c `"$TargetConfig`" -D `"$InstallDir`""
+        $psi.WorkingDirectory       = $InstallDir
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError  = $true
+        $psi.UseShellExecute        = $false
+        $psi.CreateNoWindow         = $true
+
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $exited = $proc.WaitForExit(3000)
+        if (-not $exited) {
+            try { $proc.Kill() } catch {}
+            Write-Warn "Foreground probe stayed alive for 3s. Re-register the task via [1] Install / Reconfigure Background Task."
+            return
+        }
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stderr = $proc.StandardError.ReadToEnd()
+        Write-Host "  Exit Code : $($proc.ExitCode)" -ForegroundColor Yellow
+        $combined = @($stdout, $stderr) -join "`n"
+        if (-not [string]::IsNullOrWhiteSpace($combined)) {
+            Write-Host (Remove-SensitiveTokensFromText $combined.Trim()) -ForegroundColor Red
+        } else {
+            Write-Host "  (No stdout/stderr emitted by sing-box.exe)" -ForegroundColor DarkGray
+        }
+    } catch {
+        Write-Warn "Probe failed: $(Remove-SensitiveTokensFromText "$_")"
+    }
+}
+
 function Start-And-VerifyRunner {
     $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
     if (-not $task) { throw "Scheduled Task '$ServiceName' is not registered. Run Install first." }
 
     Rotate-LogIfNeeded
+    $logLinesBefore = if (Test-Path $LogFile) { @(Get-Content $LogFile -ErrorAction SilentlyContinue).Count } else { 0 }
+
     if ($task.State -eq "Disabled") { Enable-ScheduledTask -TaskName $ServiceName | Out-Null }
     Start-ScheduledTask -TaskName $ServiceName
 
@@ -1689,10 +1724,20 @@ function Start-And-VerifyRunner {
     if (Test-Path $LogFile) { Protect-SensitiveFile $LogFile }
 
     if ($state -ne "Running") {
-        Write-Host "[ERROR] Task '$ServiceName' failed to stay running (Current state: $state)." -ForegroundColor Red
-        if (Test-Path $LogFile) {
+        $info = Get-ScheduledTaskInfo -TaskName $ServiceName -ErrorAction SilentlyContinue
+        $lastCode = if ($info) { "0x{0:X} ({0})" -f $info.LastTaskResult } else { "unknown" }
+        Write-Host "[ERROR] Task '$ServiceName' failed to stay running (Current state: $state | LastTaskResult: $lastCode)." -ForegroundColor Red
+
+        $allLines = if (Test-Path $LogFile) { @(Get-Content $LogFile -ErrorAction SilentlyContinue) } else { @() }
+        if ($allLines.Count -gt $logLinesBefore) {
             Write-Host "--- Recent Log Output ---" -ForegroundColor Yellow
-            Get-Content $LogFile -Tail 15
+            $allLines | Select-Object -Last 15 | ForEach-Object { Write-Host (Remove-SensitiveTokensFromText $_) }
+        } elseif ($allLines.Count -gt 0) {
+            Write-Host "--- Existing Log Tail (no new lines written) ---" -ForegroundColor Yellow
+            $allLines | Select-Object -Last 10 | ForEach-Object { Write-Host (Remove-SensitiveTokensFromText $_) }
+            Invoke-RuntimeStartupProbe
+        } else {
+            Invoke-RuntimeStartupProbe
         }
         throw "Runner startup check failed."
     }
@@ -1856,7 +1901,11 @@ function Invoke-RollbackInteractive([string]$TargetMode = "") {
 }
 
 function Show-LogView([string]$Mode = "") {
-    if (-not (Test-Path $LogFile)) { Write-Warn "No log file found at $LogFile"; return }
+    if (-not (Test-Path $LogFile)) {
+        Write-Warn "No log file found at $LogFile"
+        if ((Get-RunnerState) -eq "Stopped") { Invoke-RuntimeStartupProbe }
+        return
+    }
     if (-not $Mode) { $Mode = Read-Host "Press Enter for last 30 lines, 'errors' for ERROR/FATAL only, or 'live' to stream" }
     switch ($Mode.Trim().ToLower()) {
         "live"   { Write-Info "Streaming $LogFile (Press Ctrl+C to exit)..."; Get-Content $LogFile -Tail 30 -Wait }
@@ -2046,8 +2095,12 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             } else {
                 $ver = Get-InstalledSingBoxVersion
                 $sMeta = Get-ScriptMetadata
+                $tInfo = Get-ScheduledTaskInfo -TaskName $ServiceName -ErrorAction SilentlyContinue
                 $sCommitNote = if ($sMeta.commitSha) { " | commit $($sMeta.commitSha.Substring(0, [Math]::Min(7, $sMeta.commitSha.Length)))" } else { "" }
                 Write-Host "  Task         : $ServiceName [$state] (Native Scheduled Task)" -ForegroundColor $(if ($state -eq "Running") { "Green" } else { "Yellow" })
+                if ($tInfo) {
+                    Write-Host "  Last Result  : 0x$("{0:X}" -f $tInfo.LastTaskResult) ($($tInfo.LastTaskResult)) | Last Run: $($tInfo.LastRunTime)"
+                }
                 Write-Host "  Core         : $(if ($ver) { "v$ver" } else { 'unknown' }) ($(Get-ReleaseChannel))"
                 Write-Host "  Script       : v$($sMeta.version)$sCommitNote ($($sMeta.source))"
                 Write-Host "  Proxy Bypass : $($bypass.Domains.Count) domain(s), $($bypass.Apps.Count) application(s)"
