@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Interactive & unattended Windows background runner for sing-box (Native Scheduled Task + SHA256 verification + vless:// import + Proxy Bypass).
+    Interactive & unattended Windows background runner for sing-box (Native Scheduled Task + SHA256 verification + Hardened DoH/TLS + vless:// import + Proxy Bypass).
 .USAGE
     Interactive (one-liner):
         irm https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1 | iex
@@ -39,6 +39,9 @@ param(
     [switch]$PreRelease,
 
     [Parameter(Mandatory = $false)]
+    [switch]$AllowInsecureTls,
+
+    [Parameter(Mandatory = $false)]
     [string]$InstallDir = "$env:ProgramFiles\sing-box",
 
     [Parameter(Mandatory = $false)]
@@ -48,7 +51,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion = "2.2.5"
+$ScriptVersion = "2.3.0"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -101,13 +104,14 @@ if (-not $isAdmin) {
         if ($flatBypassDomains.Count -gt 0)         { $argList += " -BypassDomains " + (($flatBypassDomains | ForEach-Object { "`"$_`"" }) -join ",") }
         if ($flatBypassApps.Count -gt 0)            { $argList += " -BypassApps "    + (($flatBypassApps    | ForEach-Object { "`"$_`"" }) -join ",") }
         if ($PreRelease)                            { $argList += " -PreRelease" }
+        if ($AllowInsecureTls)                      { $argList += " -AllowInsecureTls" }
         if ($InstallDir -ne $defaultInstallDir)     { $argList += " -InstallDir `"$InstallDir`"" }
         if ($ServiceName -ne $defaultServiceName)   { $argList += " -ServiceName `"$ServiceName`"" }
         if ($ScriptUrl -ne $defaultScriptUrl)       { $argList += " -ScriptUrl `"$ScriptUrl`"" }
         Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     } else {
         $escapedUrl = $ScriptUrl.Replace("'", "''")
-        $hasCustomParams = $Action -or $PreRelease -or $ConfigPath -or $VlessUrl -or ($flatBypassDomains.Count -gt 0) -or ($flatBypassApps.Count -gt 0) -or ($InstallDir -ne $defaultInstallDir) -or ($ServiceName -ne $defaultServiceName) -or ($ScriptUrl -ne $defaultScriptUrl)
+        $hasCustomParams = $Action -or $PreRelease -or $AllowInsecureTls -or $ConfigPath -or $VlessUrl -or ($flatBypassDomains.Count -gt 0) -or ($flatBypassApps.Count -gt 0) -or ($InstallDir -ne $defaultInstallDir) -or ($ServiceName -ne $defaultServiceName) -or ($ScriptUrl -ne $defaultScriptUrl)
         $cmd = if ($hasCustomParams) {
             $parts = @("& ([scriptblock]::Create((irm '$escapedUrl').TrimStart([char]0xFEFF)))")
             if ($Action)                              { $parts += "-Action '$($Action.Replace("'", "''"))'" }
@@ -116,6 +120,7 @@ if (-not $isAdmin) {
             if ($flatBypassDomains.Count -gt 0)       { $parts += "-BypassDomains @(" + (($flatBypassDomains | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ",") + ")" }
             if ($flatBypassApps.Count -gt 0)          { $parts += "-BypassApps @("    + (($flatBypassApps    | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ",") + ")" }
             if ($PreRelease)                          { $parts += "-PreRelease" }
+            if ($AllowInsecureTls)                    { $parts += "-AllowInsecureTls" }
             if ($InstallDir -ne $defaultInstallDir)   { $parts += "-InstallDir '$($InstallDir.Replace("'", "''"))'" }
             if ($ServiceName -ne $defaultServiceName) { $parts += "-ServiceName '$($ServiceName.Replace("'", "''"))'" }
             if ($ScriptUrl -ne $defaultScriptUrl)     { $parts += "-ScriptUrl '$escapedUrl'" }
@@ -150,6 +155,13 @@ function Write-Info([string]$msg) { Write-Host "[INFO]  $msg" -ForegroundColor C
 function Write-Ok([string]$msg)   { Write-Host "[OK]    $msg" -ForegroundColor Green }
 function Write-Warn([string]$msg) { Write-Host "[WARN]  $msg" -ForegroundColor Yellow }
 
+function Remove-SensitiveTokensFromText([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $sanitized = [regex]::Replace($Text, '(?i)(vless://)([^@\s]+)@', '$1[REDACTED]@')
+    $sanitized = [regex]::Replace($sanitized, '(?i)([?&](?:pbk|sid|password|secret)=)([^&\s#]+)', '$1[REDACTED]')
+    return $sanitized
+}
+
 function Invoke-CurlFallback {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
@@ -165,7 +177,6 @@ function Invoke-CurlFallback {
     $targetFile = if ($OutFile) { $OutFile } else { Join-Path $env:TEMP ("singbox-curl-" + [System.IO.Path]::GetRandomFileName()) }
     $curlCfgFile = Join-Path $env:TEMP ("singbox-curlcfg-" + [System.IO.Path]::GetRandomFileName())
 
-    # Use curl -K config file so PowerShell 5.1 never splits URLs on '=' or '?'
     $escUri = $Uri.Replace("\", "\\").Replace('"', '\"')
     $escOut = $targetFile.Replace("\", "\\").Replace('"', '\"')
     $cfgLines = @(
@@ -201,7 +212,7 @@ function Invoke-CurlFallback {
                 }
             }
         }
-        throw "curl.exe failed to download $Uri (exit code $code): $($errOut -join ' ')"
+        throw "curl.exe failed to download remote resource (exit code $code): $($errOut -join ' ')"
     } finally {
         if (Test-Path $curlCfgFile) {
             Remove-Item -Path $curlCfgFile -Force -ErrorAction SilentlyContinue
@@ -272,12 +283,17 @@ function Get-CpuArch {
     }
 }
 
-function Protect-SensitiveFile([string]$FilePath) {
-    if (-not (Test-Path $FilePath)) { return }
+function Protect-SensitiveFile([string]$TargetPath) {
+    if (-not (Test-Path $TargetPath)) { return }
     try {
-        & icacls.exe $FilePath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" 2>$null | Out-Null
+        $item = Get-Item -Path $TargetPath -Force
+        if ($item.PSIsContainer) {
+            & icacls.exe $TargetPath /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" 2>$null | Out-Null
+        } else {
+            & icacls.exe $TargetPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" 2>$null | Out-Null
+        }
     } catch {
-        Write-Warn "Could not tighten ACLs on ${FilePath}: $_"
+        Write-Warn "Could not tighten ACLs on ${TargetPath}: $_"
     }
 }
 
@@ -400,7 +416,6 @@ function Normalize-BypassDomainEntry([string]$RawEntry) {
         $s = $Matches[1].Trim()
     }
 
-    # Strip URL scheme, path, query, fragment, and port if pasted as a full URL
     if ($s -match '^[a-zA-Z][a-zA-Z0-9+\-.]*://') {
         $u = $null
         if ([Uri]::TryCreate($s, [UriKind]::Absolute, [ref]$u) -and $u.Host) {
@@ -433,7 +448,6 @@ function Normalize-BypassAppEntry([string]$RawEntry) {
     $s = $RawEntry.Trim().Trim('"').Trim("'")
     if (-not $s) { return $null }
 
-    # Full Windows path (e.g. C:\Games\App\client.exe or \\server\share\app.exe)
     if (($s -match '^[a-zA-Z]:\\') -or $s.StartsWith('\\') -or ($s -match '[\\/]')) {
         $winPath = $s.Replace('/', '\')
         if ($winPath -notmatch '\.exe$') {
@@ -442,7 +456,6 @@ function Normalize-BypassAppEntry([string]$RawEntry) {
         return $winPath
     }
 
-    # Plain executable name (append .exe if omitted)
     if ($s -notmatch '\.exe$') {
         $s = "$s.exe"
     }
@@ -709,9 +722,16 @@ function Merge-BypassRulesIntoConfigObject {
         if ($dirOut -and $dirOut.tag) { $directOutTag = $dirOut.tag }
     }
 
-    # --- 1. Update dns (enable reverse_mapping, block Type 65 HTTPS/ECH records, strip invalid detour="direct") ---
+    # --- 1. Harden & update dns (reverse_mapping, client_subnet strip, remove deprecated independent_cache, block Type 65 HTTPS/ECH) ---
     if ($CfgObj.dns) {
+        $dnsProps = @($CfgObj.dns.PSObject.Properties.Name)
+        if ($dnsProps -contains "independent_cache") {
+            $CfgObj.dns.PSObject.Properties.Remove("independent_cache")
+        }
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "reverse_mapping" -Value $true -Force
+        if ($dnsProps -notcontains "client_subnet") {
+            $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "client_subnet" -Value "0.0.0.0/0" -Force
+        }
 
         $directDnsTag = "direct_dns"
         if ($CfgObj.dns.servers) {
@@ -719,6 +739,26 @@ function Merge-BypassRulesIntoConfigObject {
                 $sProps = @($srv.PSObject.Properties.Name)
                 if (($sProps -contains "detour") -and ("$($srv.detour)" -eq $directOutTag)) {
                     $srv.PSObject.Properties.Remove("detour")
+                }
+                if ("$($srv.type)" -in @("https", "tls", "quic", "h3")) {
+                    if ($sProps -notcontains "tls") {
+                        $sniHint = if ("$($srv.server)" -eq "1.1.1.1" -or "$($srv.server)" -eq "1.0.0.1") {
+                            "cloudflare-dns.com"
+                        } elseif ("$($srv.server)" -eq "8.8.8.8" -or "$($srv.server)" -eq "8.8.4.4") {
+                            "dns.google"
+                        } else {
+                            "$($srv.server)"
+                        }
+                        $srv | Add-Member -MemberType NoteProperty -Name "tls" -Value ([pscustomobject]([ordered]@{
+                            enabled     = $true
+                            server_name = $sniHint
+                            min_version = "1.3"
+                            utls        = [ordered]@{
+                                enabled     = $true
+                                fingerprint = "chrome"
+                            }
+                        })) -Force
+                    }
                 }
             }
             $hasDirectDns = $null -ne ($CfgObj.dns.servers | Where-Object { $_.tag -eq "direct_dns" } | Select-Object -First 1)
@@ -975,7 +1015,7 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
     }
 
     Write-Host ""
-    Write-Info "Running Proxy Bypass Diagnostics..."
+    Write-Info "Running Proxy Bypass & DNS Security Diagnostics..."
     $state = Get-RunnerState
     Write-Host "  Task State      : $state" -ForegroundColor $(if ($state -eq "Running") { "Green" } else { "Red" })
 
@@ -983,21 +1023,31 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
         $cfg = Get-Content -Path $TargetConfig -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction SilentlyContinue
         $hasSniffRule = $false
         $directRuleCount = 0
+        $blocksExternalDns = $false
         if ($cfg.route -and $cfg.route.rules) {
             foreach ($r in $cfg.route.rules) {
                 if ($r.action -eq "sniff") { $hasSniffRule = $true }
                 if ($r.outbound -eq "direct" -and ($r.domain -or $r.domain_suffix)) { $directRuleCount++ }
+                if ($r.action -eq "reject" -and $r.port -and ($r.port -contains 853)) { $blocksExternalDns = $true }
             }
         }
         $revMap = if ($cfg.dns -and $cfg.dns.reverse_mapping -eq $true) { $true } else { $false }
         $findProc = if ($cfg.route -and $cfg.route.find_process -eq $true) { $true } else { $false }
-        $directDnsObj = if ($cfg.dns -and $cfg.dns.servers) { $cfg.dns.servers | Where-Object { $_.tag -eq "direct_dns" } | Select-Object -First 1 } else { $null }
-        $dnsDetour = if ($directDnsObj -and $directDnsObj.detour) { $directDnsObj.detour } else { "(none - uses auto_detect_interface)" }
+        $hasUdpBootstrap = $false
+        $dohTlsHardened = $false
+        if ($cfg.dns -and $cfg.dns.servers) {
+            foreach ($s in $cfg.dns.servers) {
+                if ($s.type -eq "udp") { $hasUdpBootstrap = $true }
+                if ($s.tag -eq "remote_dns" -and $s.tls -and $s.tls.min_version -eq "1.3" -and $s.tls.utls -and $s.tls.utls.enabled) {
+                    $dohTlsHardened = $true
+                }
+            }
+        }
         Write-Host "  Sniff Rule      : $hasSniffRule" -ForegroundColor $(if ($hasSniffRule) { "Green" } else { "Red" })
         Write-Host "  reverse_mapping : $revMap" -ForegroundColor $(if ($revMap) { "Green" } else { "Red" })
         Write-Host "  find_process    : $findProc" -ForegroundColor $(if ($findProc) { "Green" } else { "Yellow" })
+        Write-Host "  DoH Hardening   : TLS1.3+uTLS=$dohTlsHardened | No-UDP-Bootstrap=$(-not $hasUdpBootstrap) | Port853-Drop=$blocksExternalDns" -ForegroundColor $(if ($dohTlsHardened -and -not $hasUdpBootstrap -and $blocksExternalDns) { "Green" } else { "Yellow" })
         Write-Host "  Direct Rules    : $directRuleCount domain route rule(s) in config.json" -ForegroundColor $(if ($directRuleCount -gt 0) { "Green" } else { "Red" })
-        Write-Host "  direct_dns      : detour = $dnsDetour" -ForegroundColor $(if (-not $directDnsObj.detour) { "Green" } else { "Yellow" })
     }
 
     Clear-WindowsDnsCacheQuietly
@@ -1022,8 +1072,7 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
         }
     }
     Write-Host ""
-    Write-Info "Tip: To verify exact outbound routing in logs, temporarily set log.level to 'info' via option [7] and inspect 'outbound/direct' vs 'outbound/vless'."
-    Write-Info "Tip: In Chrome/Edge, turn OFF 'Use secure DNS' (DoH) so DNS queries go through sing-box."
+    Write-Info "Tip: In Chrome/Edge/Firefox, keep browser 'Secure DNS (DoH)' turned OFF so all DNS queries pass through sing-box's hardened DoH stack."
 }
 
 function Manage-BypassInteractive {
@@ -1036,7 +1085,7 @@ function Manage-BypassInteractive {
         Write-Host "  [5] Remove Bypass Application(s)"
         Write-Host "  [6] Clear All Bypass Rules"
         Write-Host "  [7] Inspect Compiled dns & route.rules in config.json"
-        Write-Host "  [8] Test / Diagnose Domain Bypass"
+        Write-Host "  [8] Test / Diagnose Domain Bypass & DNS Hardening"
         Write-Host "  [0] Back to Main Menu"
         Write-Host ""
         $sub = Read-Host "Select bypass action"
@@ -1214,7 +1263,7 @@ function Convert-VlessUriToOutbound {
 
     $raw = $UriString.Trim()
     if ($raw -notmatch '^vless://([^@]+)@(\[[^\]]+\]|[^:/?#]+):(\d+)(?:/[^?#]*)?(\?[^#]*)?(?:#(.*))?$') {
-        throw "Invalid vless:// URI syntax: $raw"
+        throw "Invalid vless:// URI syntax."
     }
 
     $uuid      = [Uri]::UnescapeDataString($Matches[1]).Trim()
@@ -1328,6 +1377,7 @@ function Convert-VlessUriToOutbound {
         $tls = [ordered]@{
             enabled     = $true
             server_name = $sni
+            min_version = "1.3"
         }
 
         if ($q.ContainsKey("alpn") -and $q["alpn"]) {
@@ -1355,11 +1405,19 @@ function Convert-VlessUriToOutbound {
                 short_id   = $sid
             }
         } else {
-            $allowInsecure = $false
-            if ($q.ContainsKey("allowinsecure") -and ($q["allowinsecure"] -in @("1", "true", "yes"))) { $allowInsecure = $true }
-            if ($q.ContainsKey("insecure") -and ($q["insecure"] -in @("1", "true", "yes"))) { $allowInsecure = $true }
-            if ($allowInsecure) {
-                $tls["insecure"] = $true
+            $wantsInsecure = $false
+            if ($q.ContainsKey("allowinsecure") -and ($q["allowinsecure"] -in @("1", "true", "yes"))) { $wantsInsecure = $true }
+            if ($q.ContainsKey("insecure") -and ($q["insecure"] -in @("1", "true", "yes"))) { $wantsInsecure = $true }
+            if ($wantsInsecure) {
+                if ($AllowInsecureTls) {
+                    Write-Warn "Security notice: allowInsecure enabled on '$Tag' via explicit -AllowInsecureTls flag."
+                    $tls["insecure"] = $true
+                } else {
+                    Write-Warn "Security hardening: Ignored allowInsecure=1 on '$Tag' (pass -AllowInsecureTls to override)."
+                    $tls["insecure"] = $false
+                }
+            } else {
+                $tls["insecure"] = $false
             }
         }
 
@@ -1380,6 +1438,17 @@ function Convert-VlessUriToOutbound {
         }
 
         $outbound["tls"] = $tls
+
+        # Enable padded h2mux on non-Vision TCP/WS/HTTPUpgrade nodes to mask packet lengths
+        if (-not $flow -and ($netType -in @("tcp", "ws", "httpupgrade"))) {
+            $outbound["multiplex"] = [ordered]@{
+                enabled         = $true
+                protocol        = "h2mux"
+                max_connections = 4
+                min_streams     = 4
+                padding         = $true
+            }
+        }
     }
 
     return [pscustomobject]@{
@@ -1476,7 +1545,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     $bypass = Get-BypassConfig
     $lists  = Build-BypassRuleLists $bypass
 
-    # 3-Tier Leak-Free DNS with reverse_mapping + Type 65 HTTPS/ECH reject
+    # Pure IP-addressed DoH (TLS 1.3 + uTLS Chrome, zero UDP bootstrap, EDNS0 client_subnet stripped)
     $dnsRules = @(
         [ordered]@{
             query_type = @("HTTPS")
@@ -1538,6 +1607,24 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
             process_name = @("sing-box.exe")
         },
         [ordered]@{
+            port   = @(853)
+            action = "reject"
+            method = "drop"
+        },
+        [ordered]@{
+            ip_cidr = @(
+                "1.1.1.1/32", "1.0.0.1/32",
+                "8.8.8.8/32", "8.8.4.4/32",
+                "9.9.9.9/32", "149.112.112.112/32",
+                "2606:4700:4700::1111/128", "2606:4700:4700::1001/128",
+                "2001:4860:4860::8888/128", "2001:4860:4860::8844/128",
+                "2620:fe::fe/128", "2620:fe::9/128"
+            )
+            port    = @(53, 443, 853)
+            action  = "reject"
+            method  = "drop"
+        },
+        [ordered]@{
             type   = "logical"
             mode   = "or"
             rules  = @(
@@ -1573,29 +1660,72 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         dns = [ordered]@{
             servers = @(
                 [ordered]@{
-                    type   = "udp"
-                    tag    = "bootstrap_dns"
+                    type   = "https"
+                    tag    = "direct_dns"
                     server = "1.1.1.1"
+                    path   = "/dns-query"
+                    tls    = [ordered]@{
+                        enabled     = $true
+                        server_name = "cloudflare-dns.com"
+                        min_version = "1.3"
+                        utls        = [ordered]@{
+                            enabled     = $true
+                            fingerprint = "chrome"
+                        }
+                    }
                 },
                 [ordered]@{
-                    type            = "https"
-                    tag             = "direct_dns"
-                    server          = "1.1.1.1"
-                    path            = "/dns-query"
-                    domain_resolver = "bootstrap_dns"
+                    type   = "https"
+                    tag    = "direct_dns_backup"
+                    server = "1.0.0.1"
+                    path   = "/dns-query"
+                    tls    = [ordered]@{
+                        enabled     = $true
+                        server_name = "cloudflare-dns.com"
+                        min_version = "1.3"
+                        utls        = [ordered]@{
+                            enabled     = $true
+                            fingerprint = "chrome"
+                        }
+                    }
                 },
                 [ordered]@{
-                    type            = "https"
-                    tag             = "remote_dns"
-                    server          = "dns.google"
-                    path            = "/dns-query"
-                    domain_resolver = "bootstrap_dns"
-                    detour          = "proxy"
+                    type   = "https"
+                    tag    = "remote_dns"
+                    server = "8.8.8.8"
+                    path   = "/dns-query"
+                    detour = "proxy"
+                    tls    = [ordered]@{
+                        enabled     = $true
+                        server_name = "dns.google"
+                        min_version = "1.3"
+                        utls        = [ordered]@{
+                            enabled     = $true
+                            fingerprint = "chrome"
+                        }
+                    }
+                },
+                [ordered]@{
+                    type   = "https"
+                    tag    = "remote_dns_backup"
+                    server = "8.8.4.4"
+                    path   = "/dns-query"
+                    detour = "proxy"
+                    tls    = [ordered]@{
+                        enabled     = $true
+                        server_name = "dns.google"
+                        min_version = "1.3"
+                        utls        = [ordered]@{
+                            enabled     = $true
+                            fingerprint = "chrome"
+                        }
+                    }
                 }
             )
             rules           = $dnsRules
             final           = "remote_dns"
             strategy        = "prefer_ipv4"
+            client_subnet   = "0.0.0.0/0"
             reverse_mapping = $true
         }
         inbounds = @(
@@ -1906,6 +2036,7 @@ function Restart-ManagerScript {
 
     $reloadArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$LocalScript`"")
     if ($PreRelease)                            { $reloadArgs += "-PreRelease" }
+    if ($AllowInsecureTls)                      { $reloadArgs += "-AllowInsecureTls" }
     if ($InstallDir -ne $defaultInstallDir)     { $reloadArgs += @("-InstallDir", "`"$InstallDir`"") }
     if ($ServiceName -ne $defaultServiceName)   { $reloadArgs += @("-ServiceName", "`"$ServiceName`"") }
     if ($ScriptUrl -ne $defaultScriptUrl)       { $reloadArgs += @("-ScriptUrl", "`"$ScriptUrl`"") }
@@ -2032,6 +2163,13 @@ function Test-SingBoxConfigFile([string]$PathToCheck) {
                 }
             }
         }
+        if ($cfgObj.dns -and $cfgObj.dns.servers) {
+            foreach ($srv in $cfgObj.dns.servers) {
+                if ($srv.type -eq "udp") {
+                    Write-Warn "Security notice: DNS server '$($srv.tag)' uses plaintext UDP ($($srv.server))."
+                }
+            }
+        }
     } catch {}
 
     Write-Ok "Configuration syntax and schema check passed."
@@ -2049,7 +2187,7 @@ function Stage-And-InstallConfig([string]$SourceInput) {
         throw "Security error: Plaintext HTTP URLs are blocked. Use HTTPS, a local file path, or vless:// link(s)."
     } elseif ($trimmedInput -match "(?i)^vless://") {
         $vlessLinks = Extract-VlessLinksFromText $trimmedInput
-        Write-Info "Compiling $($vlessLinks.Count) vless:// link(s) into hardened TUN + 3-tier DNS config.json..."
+        Write-Info "Compiling $($vlessLinks.Count) vless:// link(s) into hardened TUN + pure IP-DoH config.json..."
         $compiledJson = Build-SingBoxConfigFromVless -VlessLinks $vlessLinks
         [System.IO.File]::WriteAllText($stagedConfig, $compiledJson, (New-Object System.Text.UTF8Encoding($false)))
     } elseif (Test-ValidHttpsUri $trimmedInput) {
@@ -2068,7 +2206,7 @@ function Stage-And-InstallConfig([string]$SourceInput) {
             if ($vlessLinks.Count -eq 0) {
                 throw "Remote URL did not return valid sing-box JSON or any vless:// links."
             }
-            Write-Info "Decoded $($vlessLinks.Count) vless:// node(s) from subscription URL; compiling config.json..."
+            Write-Info "Decoded $($vlessLinks.Count) vless:// node(s) from subscription URL; compiling hardened config.json..."
             $compiledJson = Build-SingBoxConfigFromVless -VlessLinks $vlessLinks
             [System.IO.File]::WriteAllText($stagedConfig, $compiledJson, (New-Object System.Text.UTF8Encoding($false)))
         }
@@ -2083,12 +2221,12 @@ function Stage-And-InstallConfig([string]$SourceInput) {
             if ($vlessLinks.Count -eq 0) {
                 throw "File '$trimmedInput' is neither valid JSON nor a vless:// link list."
             }
-            Write-Info "Compiled $($vlessLinks.Count) vless:// link(s) from $trimmedInput into config.json..."
+            Write-Info "Compiled $($vlessLinks.Count) vless:// link(s) from $trimmedInput into hardened config.json..."
             $compiledJson = Build-SingBoxConfigFromVless -VlessLinks $vlessLinks
             [System.IO.File]::WriteAllText($stagedConfig, $compiledJson, (New-Object System.Text.UTF8Encoding($false)))
         }
     } else {
-        throw "Config source not found (expected existing file path, valid https:// URL, or vless:// link): $trimmedInput"
+        throw "Config source not found (expected existing file path, valid https:// URL, or vless:// link)."
     }
 
     Test-SingBoxConfigFile $stagedConfig
@@ -2165,11 +2303,14 @@ function Register-SingBoxTask {
 }
 
 function Rotate-LogIfNeeded {
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    Protect-SensitiveFile $LogDir
     if (Test-Path $LogFile) {
         $size = (Get-Item $LogFile).Length
         if ($size -gt 10485760) {
             $oldLog = "$LogFile.old"
             Move-Item -Path $LogFile -Destination $oldLog -Force -ErrorAction SilentlyContinue
+            Protect-SensitiveFile $oldLog
         }
     }
 }
@@ -2206,7 +2347,6 @@ function Start-And-VerifyRunner {
     }
 
     Rotate-LogIfNeeded
-    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 
     if ($task.State -eq "Disabled") {
         Enable-ScheduledTask -TaskName $ServiceName | Out-Null
@@ -2217,6 +2357,10 @@ function Start-And-VerifyRunner {
     for ($i = 0; $i -lt 5; $i++) {
         Start-Sleep -Milliseconds 500
         $state = Get-RunnerState
+    }
+
+    if (Test-Path $LogFile) {
+        Protect-SensitiveFile $LogFile
     }
 
     if ($state -ne "Running") {
@@ -2260,7 +2404,7 @@ function Test-ProxyConnectivity {
         try {
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             $reqParams = @{
-                Uri             = "https://1.1.1.1/cdn-cgi/trace"
+                Uri             = "https://www.cloudflare.com/cdn-cgi/trace"
                 TimeoutSec      = 8
                 UseBasicParsing = $true
             }
@@ -2281,7 +2425,7 @@ function Test-ProxyConnectivity {
 
             Write-Ok "$($t.Label) -> Exit IP: $ip | Country: $loc | Edge: $colo | Latency: ${ms}ms"
         } catch {
-            Write-Warn "$($t.Label) -> Check failed: $_"
+            Write-Warn "$($t.Label) -> Check failed: $(Remove-SensitiveTokensFromText "$_")"
         }
     }
 }
@@ -2551,6 +2695,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
     switch ($SelectedAction) {
         "install" {
             New-Item -ItemType Directory -Path $InstallDir, $LogDir -Force | Out-Null
+            Protect-SensitiveFile $LogDir
 
             if (($BypassDomains -and $BypassDomains.Count -gt 0) -or ($BypassApps -and $BypassApps.Count -gt 0)) {
                 $null = Add-BypassEntries -DomainsToAdd $BypassDomains -AppsToAdd $BypassApps
@@ -2575,6 +2720,9 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
         }
 
         "import-vless" {
+            if ($VlessUrl) {
+                Write-Warn "Security notice: Passing vless:// links via -VlessUrl records the URI in PowerShell command history. Prefer interactive [2] or a file path."
+            }
             $importSource = if ($VlessUrl) { $VlessUrl } else { $SelectedConfig }
             if ([string]::IsNullOrWhiteSpace($importSource)) {
                 throw "Provide -VlessUrl or -ConfigPath with a vless:// link or Base64 subscription URL."
@@ -2700,7 +2848,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                     Start-And-VerifyRunner
                 }
             } catch {
-                Write-Host "[ERROR] $_" -ForegroundColor Red
+                Write-Host "[ERROR] $(Remove-SensitiveTokensFromText "$_")" -ForegroundColor Red
                 $restore = Read-Host "Restore previous working backup (config.json.bak)? [Y/n]"
                 if ($restore -notmatch "^[Nn]$") {
                     Copy-Item -Path $BackupConfig -Destination $TargetConfig -Force
@@ -2896,10 +3044,7 @@ try {
                     default { Write-Warn "Invalid selection." }
                 }
             } catch {
-                Write-Host "[ERROR] $_" -ForegroundColor Red
-                if ($_.ScriptStackTrace) {
-                    Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
-                }
+                Write-Host "[ERROR] $(Remove-SensitiveTokensFromText "$_")" -ForegroundColor Red
             }
             Write-Host ""
             Read-Host "Press Enter to continue"
@@ -2907,10 +3052,7 @@ try {
     }
 }
 catch {
-    Write-Host "[FATAL ERROR] $_" -ForegroundColor Red
-    if ($_.ScriptStackTrace) {
-        Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
-    }
+    Write-Host "[FATAL ERROR] $(Remove-SensitiveTokensFromText "$_")" -ForegroundColor Red
     if (-not $Action) {
         Read-Host "Press Enter to close"
     }
