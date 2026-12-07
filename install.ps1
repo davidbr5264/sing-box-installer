@@ -48,7 +48,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion = "2.2.4"
+$ScriptVersion = "2.2.5"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -619,10 +619,8 @@ function Remove-ManagedBypassItemsFromRule {
     if ($null -eq $Rule) { return $null }
     $props = @($Rule.PSObject.Properties.Name)
 
-    # Clean up any legacy rule that had _managed_by
     if ($props -contains "_managed_by") { return $null }
 
-    # Only touch simple direct rules matching ActionKey == ActionTarget with no extra conditions
     if ($props -notcontains $ActionKey) { return $Rule }
     if ("$($Rule.$ActionKey)" -ne $ActionTarget) { return $Rule }
 
@@ -711,8 +709,10 @@ function Merge-BypassRulesIntoConfigObject {
         if ($dirOut -and $dirOut.tag) { $directOutTag = $dirOut.tag }
     }
 
-    # --- 1. Update dns.rules & strip invalid detour="direct" (sing-box 1.15+ forbids detour to empty direct outbound) ---
+    # --- 1. Update dns (enable reverse_mapping, block Type 65 HTTPS/ECH records, strip invalid detour="direct") ---
     if ($CfgObj.dns) {
+        $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "reverse_mapping" -Value $true -Force
+
         $directDnsTag = "direct_dns"
         if ($CfgObj.dns.servers) {
             foreach ($srv in $CfgObj.dns.servers) {
@@ -729,15 +729,28 @@ function Merge-BypassRulesIntoConfigObject {
         }
 
         $existingDnsRules = @()
+        $hasHttpsReject = $false
         if ($CfgObj.dns.rules) {
             foreach ($r in $CfgObj.dns.rules) {
                 $cleaned = Remove-ManagedBypassItemsFromRule -Rule $r -ActionKey "server" -ActionTarget $directDnsTag `
                     -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet `
                     -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet
                 if ($null -ne $cleaned) {
+                    $cProps = @($cleaned.PSObject.Properties.Name)
+                    if (($cProps -contains "action") -and ("$($cleaned.action)" -eq "reject") -and ($cProps -contains "query_type") -and ($cleaned.query_type -contains "HTTPS")) {
+                        $hasHttpsReject = $true
+                    }
                     $existingDnsRules += $cleaned
                 }
             }
+        }
+
+        $prefixDnsRules = @()
+        if (-not $hasHttpsReject -and ($lists.HasDomains -or $lists.HasApps)) {
+            $prefixDnsRules += [pscustomobject]([ordered]@{
+                query_type = @("HTTPS")
+                action     = "reject"
+            })
         }
 
         $newDnsRules = @()
@@ -760,11 +773,15 @@ function Merge-BypassRulesIntoConfigObject {
             $newDnsRules += [pscustomobject]$appDnsRule
         }
 
-        $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($existingDnsRules + $newDnsRules) -Force
+        $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($prefixDnsRules + $existingDnsRules + $newDnsRules) -Force
     }
 
-    # --- 2. Update route.rules (sniff first, reject QUIC UDP 443 so browsers use TCP SNI, then bypass rules) ---
+    # --- 2. Update route (enable find_process, sniff first, reject QUIC UDP 443, then bypass rules) ---
     if ($CfgObj.route) {
+        if ($lists.HasApps) {
+            $CfgObj.route | Add-Member -MemberType NoteProperty -Name "find_process" -Value $true -Force
+        }
+
         $existingRouteRules = @()
         if ($CfgObj.route.rules) {
             foreach ($r in $CfgObj.route.rules) {
@@ -793,13 +810,6 @@ function Merge-BypassRulesIntoConfigObject {
 
         $hasSniff = $false
         $hasQuicReject = $false
-        if ($CfgObj.inbounds) {
-            foreach ($inb in $CfgObj.inbounds) {
-                if (($inb.PSObject.Properties.Name -contains "sniff") -and ($inb.sniff -eq $true)) {
-                    $hasSniff = $true
-                }
-            }
-        }
         foreach ($r in $existingRouteRules) {
             $rProps = @($r.PSObject.Properties.Name)
             if (($rProps -contains "action") -and ("$($r.action)" -eq "sniff")) {
@@ -937,7 +947,7 @@ function Show-CompiledBypassRulesInConfig {
     }
     $cfgObj = Get-Content -Path $TargetConfig -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
     Write-Host ""
-    Write-Host "--- Active dns.servers & dns.rules in config.json ---" -ForegroundColor Cyan
+    Write-Host "--- Active dns config in config.json ---" -ForegroundColor Cyan
     if ($cfgObj.dns) {
         Write-Host ($cfgObj.dns | ConvertTo-Json -Depth 6)
     } else {
@@ -967,7 +977,7 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
     Write-Host ""
     Write-Info "Running Proxy Bypass Diagnostics..."
     $state = Get-RunnerState
-    Write-Host "  Task State   : $state" -ForegroundColor $(if ($state -eq "Running") { "Green" } else { "Red" })
+    Write-Host "  Task State      : $state" -ForegroundColor $(if ($state -eq "Running") { "Green" } else { "Red" })
 
     if (Test-Path $TargetConfig) {
         $cfg = Get-Content -Path $TargetConfig -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction SilentlyContinue
@@ -979,11 +989,15 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
                 if ($r.outbound -eq "direct" -and ($r.domain -or $r.domain_suffix)) { $directRuleCount++ }
             }
         }
+        $revMap = if ($cfg.dns -and $cfg.dns.reverse_mapping -eq $true) { $true } else { $false }
+        $findProc = if ($cfg.route -and $cfg.route.find_process -eq $true) { $true } else { $false }
         $directDnsObj = if ($cfg.dns -and $cfg.dns.servers) { $cfg.dns.servers | Where-Object { $_.tag -eq "direct_dns" } | Select-Object -First 1 } else { $null }
         $dnsDetour = if ($directDnsObj -and $directDnsObj.detour) { $directDnsObj.detour } else { "(none - uses auto_detect_interface)" }
-        Write-Host "  Sniff Rule   : $hasSniffRule" -ForegroundColor $(if ($hasSniffRule) { "Green" } else { "Red" })
-        Write-Host "  Direct Rules : $directRuleCount domain route rule(s) in config.json" -ForegroundColor $(if ($directRuleCount -gt 0) { "Green" } else { "Red" })
-        Write-Host "  direct_dns   : detour = $dnsDetour" -ForegroundColor $(if (-not $directDnsObj.detour) { "Green" } else { "Yellow" })
+        Write-Host "  Sniff Rule      : $hasSniffRule" -ForegroundColor $(if ($hasSniffRule) { "Green" } else { "Red" })
+        Write-Host "  reverse_mapping : $revMap" -ForegroundColor $(if ($revMap) { "Green" } else { "Red" })
+        Write-Host "  find_process    : $findProc" -ForegroundColor $(if ($findProc) { "Green" } else { "Yellow" })
+        Write-Host "  Direct Rules    : $directRuleCount domain route rule(s) in config.json" -ForegroundColor $(if ($directRuleCount -gt 0) { "Green" } else { "Red" })
+        Write-Host "  direct_dns      : detour = $dnsDetour" -ForegroundColor $(if (-not $directDnsObj.detour) { "Green" } else { "Yellow" })
     }
 
     Clear-WindowsDnsCacheQuietly
@@ -1008,7 +1022,8 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
         }
     }
     Write-Host ""
-    Write-Info "Note: In Chrome/Edge, ensure 'Use secure DNS' (DoH) is turned OFF so DNS queries use system port 53."
+    Write-Info "Tip: To verify exact outbound routing in logs, temporarily set log.level to 'info' via option [7] and inspect 'outbound/direct' vs 'outbound/vless'."
+    Write-Info "Tip: In Chrome/Edge, turn OFF 'Use secure DNS' (DoH) so DNS queries go through sing-box."
 }
 
 function Manage-BypassInteractive {
@@ -1181,7 +1196,6 @@ function Parse-QueryStringPreservingPlus([string]$RawQuery) {
         $idx = $pair.IndexOf('=')
         if ($idx -ge 0) {
             $k = [Uri]::UnescapeDataString($pair.Substring(0, $idx)).ToLowerInvariant()
-            # UnescapeDataString preserves '+' (crucial for base64 pbk= and ech= values)
             $v = [Uri]::UnescapeDataString($pair.Substring($idx + 1))
             $map[$k] = $v
         } else {
@@ -1229,12 +1243,10 @@ function Convert-VlessUriToOutbound {
         packet_encoding = "xudp"
     }
 
-    # Vision flow is only valid over TCP with TLS or Reality
     if ($flow -and ($netType -eq "tcp") -and ($security -in @("tls", "reality"))) {
         $outbound["flow"] = $flow
     }
 
-    # --- Transport ---
     switch ($netType) {
         "tcp" { }
         "ws" {
@@ -1303,7 +1315,6 @@ function Convert-VlessUriToOutbound {
         }
     }
 
-    # --- TLS / Reality / ECH ---
     if ($security -in @("tls", "reality")) {
         $sni = if ($q.ContainsKey("sni") -and $q["sni"]) {
             Normalize-DomainOrHost $q["sni"]
@@ -1352,7 +1363,6 @@ function Convert-VlessUriToOutbound {
             }
         }
 
-        # Encrypted Client Hello (ECH)
         if ($q.ContainsKey("ech") -and -not [string]::IsNullOrWhiteSpace($q["ech"])) {
             $echVal = $q["ech"].Trim()
             $echConfigB64 = $null
@@ -1466,8 +1476,13 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     $bypass = Get-BypassConfig
     $lists  = Build-BypassRuleLists $bypass
 
-    # 3-Tier Leak-Free DNS: bootstrap_dns + direct_dns use auto_detect_interface directly, remote_dns detours over proxy
-    $dnsRules = @()
+    # 3-Tier Leak-Free DNS with reverse_mapping + Type 65 HTTPS/ECH reject
+    $dnsRules = @(
+        [ordered]@{
+            query_type = @("HTTPS")
+            action     = "reject"
+        }
+    )
     if ($proxyDomains.Count -gt 0) {
         $dnsRules += [ordered]@{
             action = "route"
@@ -1509,7 +1524,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
             action  = "reject"
         },
         [ordered]@{
-            ip_cidr = @("172.18.0.1/32")
+            ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128")
             action  = "reject"
             method  = "drop"
         },
@@ -1578,16 +1593,17 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
                     detour          = "proxy"
                 }
             )
-            rules    = $dnsRules
-            final    = "remote_dns"
-            strategy = "prefer_ipv4"
+            rules           = $dnsRules
+            final           = "remote_dns"
+            strategy        = "prefer_ipv4"
+            reverse_mapping = $true
         }
         inbounds = @(
             [ordered]@{
                 type                     = "tun"
                 tag                      = "singbox_tun"
                 interface_name           = "singbox_tun"
-                address                  = @("172.18.0.1/30")
+                address                  = @("172.18.0.1/30", "fdfe:dcba:9876::1/126")
                 auto_route               = $true
                 strict_route             = $true
                 endpoint_independent_nat = $true
@@ -1596,6 +1612,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         outbounds = $outbounds
         route = [ordered]@{
             auto_detect_interface   = $true
+            find_process            = $true
             default_domain_resolver = "direct_dns"
             rules                   = $routeRules
             final                   = "proxy"
