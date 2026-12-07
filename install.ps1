@@ -51,7 +51,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.4"
+$ScriptVersion      = "2.3.5"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -326,8 +326,13 @@ function Set-SavedConfigSourceUrl([string]$Url) {
 }
 
 function Get-SingBoxProcesses {
-    return @(Get-CimInstance Win32_Process -Filter "Name = 'sing-box.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($ExePath, [System.StringComparison]::OrdinalIgnoreCase) })
+    $procs = @(Get-Process -Name "sing-box" -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return @() }
+    $matched = @($procs | Where-Object {
+        (-not $_.Path) -or $_.Path.Equals($ExePath, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($matched.Count -gt 0) { return $matched }
+    return $procs
 }
 
 function Get-RunnerState {
@@ -1673,7 +1678,7 @@ function Get-ConfiguredTunInterfaceNames {
 }
 
 function Clear-OrphanedTunAdapters {
-    if (Get-Process -Name "sing-box" -ErrorAction SilentlyContinue) { return }
+    if ((Get-SingBoxProcesses).Count -gt 0) { return }
     $tunNames = Get-ConfiguredTunInterfaceNames
 
     $ghostDevices = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {
@@ -1686,6 +1691,16 @@ function Clear-OrphanedTunAdapters {
     foreach ($dev in $ghostDevices) {
         Write-Info "Removing orphaned TUN device '$($dev.FriendlyName)' ($($dev.InstanceId))..."
         & pnputil.exe /remove-device "$($dev.InstanceId)" 2>$null | Out-Null
+    }
+
+    $netRegRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}"
+    Get-ChildItem -Path $netRegRoot -ErrorAction SilentlyContinue | ForEach-Object {
+        $connKey = Join-Path $_.PSPath "Connection"
+        $ifName  = (Get-ItemProperty -Path $connKey -Name "Name" -ErrorAction SilentlyContinue).Name
+        if ($ifName -and ($tunNames -contains $ifName)) {
+            Write-Info "Cleaning stale network profile registry entry for '$ifName'..."
+            Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $tunDeadline = (Get-Date).AddSeconds(3)
@@ -1707,7 +1722,7 @@ function Stop-RunnerCleanly {
 
     $deadline = (Get-Date).AddSeconds(4)
     while ((Get-Date) -lt $deadline) {
-        if (-not (Get-Process -Name "sing-box" -ErrorAction SilentlyContinue)) { break }
+        if ((Get-SingBoxProcesses).Count -eq 0) { break }
         Start-Sleep -Milliseconds 250
     }
 
@@ -1767,7 +1782,7 @@ function Start-And-VerifyRunner {
     Start-ScheduledTask -TaskName $ServiceName
 
     $state = "Stopped"
-    for ($i = 0; $i -lt 5; $i++) {
+    for ($i = 0; $i -lt 6; $i++) {
         Start-Sleep -Milliseconds 500
         $state = Get-RunnerState
     }
