@@ -51,7 +51,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.5"
+$ScriptVersion      = "2.3.6"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -1211,6 +1211,8 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
                 tag                      = "singbox_tun"
                 interface_name           = "singbox_tun"
                 address                  = @("172.18.0.1/30", "fdfe:dcba:9876::1/126")
+                mtu                      = 1400
+                stack                    = "mixed"
                 auto_route               = $true
                 strict_route             = $true
                 endpoint_independent_nat = $true
