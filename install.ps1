@@ -47,7 +47,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion = "2.2.1"
+$ScriptVersion = "2.2.2"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -615,11 +615,14 @@ function Remove-ManagedBypassItemsFromRule {
     if ($props -notcontains $ActionKey) { return $Rule }
     if ("$($Rule.$ActionKey)" -ne $ActionTarget) { return $Rule }
 
-    $allowedKeys = @($ActionKey, "domain", "domain_suffix", "process_name", "process_path")
+    $allowedKeys = @($ActionKey, "action", "domain", "domain_suffix", "process_name", "process_path")
     foreach ($p in $props) {
         if ($allowedKeys -notcontains $p) {
             return $Rule
         }
+    }
+    if (($props -contains "action") -and ("$($Rule.action)" -ne "route")) {
+        return $Rule
     }
 
     $matcherKeys = @("domain", "domain_suffix", "process_name", "process_path")
@@ -630,6 +633,9 @@ function Remove-ManagedBypassItemsFromRule {
     if (-not $hasAnyMatcher) { return $Rule }
 
     $cloned = [ordered]@{}
+    if ($props -contains "action") {
+        $cloned["action"] = "$($Rule.action)"
+    }
     $cloned[$ActionKey] = $ActionTarget
     $remainingMatchers = 0
 
@@ -713,13 +719,19 @@ function Merge-BypassRulesIntoConfigObject {
 
         $newDnsRules = @()
         if ($lists.HasDomains) {
-            $domDnsRule = [ordered]@{ server = $directDnsTag }
+            $domDnsRule = [ordered]@{
+                action = "route"
+                server = $directDnsTag
+            }
             if ($lists.ExactDomains.Count -gt 0)  { $domDnsRule["domain"]        = $lists.ExactDomains }
             if ($lists.SuffixDomains.Count -gt 0) { $domDnsRule["domain_suffix"] = $lists.SuffixDomains }
             $newDnsRules += [pscustomobject]$domDnsRule
         }
         if ($lists.HasApps) {
-            $appDnsRule = [ordered]@{ server = $directDnsTag }
+            $appDnsRule = [ordered]@{
+                action = "route"
+                server = $directDnsTag
+            }
             if ($lists.ProcNames.Count -gt 0) { $appDnsRule["process_name"] = $lists.ProcNames }
             if ($lists.ProcPaths.Count -gt 0) { $appDnsRule["process_path"] = $lists.ProcPaths }
             $newDnsRules += [pscustomobject]$appDnsRule
@@ -728,7 +740,7 @@ function Merge-BypassRulesIntoConfigObject {
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($existingDnsRules + $newDnsRules) -Force
     }
 
-    # --- 2. Update route.rules (route bypassed domains & apps to direct before catch-all proxy) ---
+    # --- 2. Update route.rules (route bypassed domains & apps to direct before catch-all proxy rules) ---
     if ($CfgObj.route) {
         $directOutTag = "direct"
         if ($CfgObj.outbounds) {
@@ -762,19 +774,55 @@ function Merge-BypassRulesIntoConfigObject {
             $managedRouteRules += [pscustomobject]$appRouteRule
         }
 
-        # Insert before any catch-all port_range 0:65535 rule if present, otherwise append before route.final
-        $rebuiltRouteRules = @()
-        $inserted = $false
-        foreach ($r in $existingRouteRules) {
-            $rProps = $r.PSObject.Properties.Name
-            if (-not $inserted -and ($rProps -contains "port_range") -and ($r.port_range -contains "0:65535")) {
-                $rebuiltRouteRules += $managedRouteRules
-                $inserted = $true
+        # Ensure protocol sniffing is enabled so domain/domain_suffix rules can match TLS/HTTP/QUIC traffic
+        $hasSniff = $false
+        if ($CfgObj.inbounds) {
+            foreach ($inb in $CfgObj.inbounds) {
+                if (($inb.PSObject.Properties.Name -contains "sniff") -and ($inb.sniff -eq $true)) {
+                    $hasSniff = $true
+                }
             }
-            $rebuiltRouteRules += $r
         }
-        if (-not $inserted) {
-            $rebuiltRouteRules += $managedRouteRules
+        foreach ($r in $existingRouteRules) {
+            if (($r.PSObject.Properties.Name -contains "action") -and ("$($r.action)" -eq "sniff")) {
+                $hasSniff = $true
+            }
+        }
+
+        # Place bypass rules immediately after sniff / hijack-dns / ip_is_private rules (before any catch-all proxy rules)
+        $rebuiltRouteRules = @()
+        if ($managedRouteRules.Count -gt 0) {
+            $insertAfterIdx = -1
+            for ($idx = 0; $idx -lt $existingRouteRules.Count; $idx++) {
+                $r = $existingRouteRules[$idx]
+                $rProps = @($r.PSObject.Properties.Name)
+                $rAction = if ($rProps -contains "action") { "$($r.action)" } else { "" }
+                $isPrivateDirect = ($rProps -contains "ip_is_private") -and ($r.ip_is_private -eq $true)
+                if ($rAction -in @("sniff", "hijack-dns") -or $isPrivateDirect) {
+                    $insertAfterIdx = $idx
+                }
+            }
+
+            if ($insertAfterIdx -ge 0) {
+                for ($idx = 0; $idx -lt $existingRouteRules.Count; $idx++) {
+                    $rebuiltRouteRules += $existingRouteRules[$idx]
+                    if ($idx -eq $insertAfterIdx) {
+                        if (-not $hasSniff) {
+                            $rebuiltRouteRules += [pscustomobject]([ordered]@{ action = "sniff" })
+                            $hasSniff = $true
+                        }
+                        $rebuiltRouteRules += $managedRouteRules
+                    }
+                }
+            } else {
+                if (-not $hasSniff) {
+                    $rebuiltRouteRules += [pscustomobject]([ordered]@{ action = "sniff" })
+                }
+                $rebuiltRouteRules += $managedRouteRules
+                $rebuiltRouteRules += $existingRouteRules
+            }
+        } else {
+            $rebuiltRouteRules = $existingRouteRules
         }
 
         $CfgObj.route | Add-Member -MemberType NoteProperty -Name "rules" -Value $rebuiltRouteRules -Force
@@ -849,6 +897,29 @@ function Show-BypassSummary {
     Write-Host ""
 }
 
+function Show-CompiledBypassRulesInConfig {
+    if (-not (Test-Path $TargetConfig)) {
+        Write-Warn "No config.json found at $TargetConfig."
+        return
+    }
+    $cfgObj = Get-Content -Path $TargetConfig -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+    Write-Host ""
+    Write-Host "--- Active dns.rules in config.json ---" -ForegroundColor Cyan
+    if ($cfgObj.dns -and $cfgObj.dns.rules) {
+        Write-Host ($cfgObj.dns.rules | ConvertTo-Json -Depth 6)
+    } else {
+        Write-Host "(none)" -ForegroundColor DarkGray
+    }
+    Write-Host ""
+    Write-Host "--- Active route.rules in config.json ---" -ForegroundColor Cyan
+    if ($cfgObj.route -and $cfgObj.route.rules) {
+        Write-Host ($cfgObj.route.rules | ConvertTo-Json -Depth 6)
+    } else {
+        Write-Host "(none)" -ForegroundColor DarkGray
+    }
+    Write-Host ""
+}
+
 function Manage-BypassInteractive {
     while ($true) {
         Show-BypassSummary
@@ -858,6 +929,7 @@ function Manage-BypassInteractive {
         Write-Host "  [4] Remove Bypass Domain(s)"
         Write-Host "  [5] Remove Bypass Application(s)"
         Write-Host "  [6] Clear All Bypass Rules"
+        Write-Host "  [7] Inspect Compiled dns.rules & route.rules in config.json"
         Write-Host "  [0] Back to Main Menu"
         Write-Host ""
         $sub = Read-Host "Select bypass action"
@@ -952,6 +1024,10 @@ function Manage-BypassInteractive {
                         Write-Ok "Cleared all bypass rules."
                     }
                 }
+            }
+            "7" {
+                Show-CompiledBypassRulesInConfig
+                Read-Host "Press Enter to return"
             }
             "0" { return }
             default { Write-Warn "Invalid selection." }
@@ -1293,18 +1369,25 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     $dnsRules = @()
     if ($proxyDomains.Count -gt 0) {
         $dnsRules += [ordered]@{
+            action = "route"
             domain = $proxyDomains
             server = "direct_dns"
         }
     }
     if ($lists.HasDomains) {
-        $domDns = [ordered]@{ server = "direct_dns" }
+        $domDns = [ordered]@{
+            action = "route"
+            server = "direct_dns"
+        }
         if ($lists.ExactDomains.Count -gt 0)  { $domDns["domain"]        = $lists.ExactDomains }
         if ($lists.SuffixDomains.Count -gt 0) { $domDns["domain_suffix"] = $lists.SuffixDomains }
         $dnsRules += $domDns
     }
     if ($lists.HasApps) {
-        $appDns = [ordered]@{ server = "direct_dns" }
+        $appDns = [ordered]@{
+            action = "route"
+            server = "direct_dns"
+        }
         if ($lists.ProcNames.Count -gt 0) { $appDns["process_name"] = $lists.ProcNames }
         if ($lists.ProcPaths.Count -gt 0) { $appDns["process_path"] = $lists.ProcPaths }
         $dnsRules += $appDns
