@@ -47,7 +47,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion = "2.2.0"
+$ScriptVersion = "2.2.1"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -521,7 +521,11 @@ function Add-BypassEntries {
     $current = Get-BypassConfig
     $mergedDomains = @($current.Domains) + @(Split-BypassInputs $DomainsToAdd)
     $mergedApps    = @($current.Apps)    + @(Split-BypassInputs $AppsToAdd)
-    return (Save-BypassConfig -Domains $mergedDomains -Apps $mergedApps)
+    $saved = Save-BypassConfig -Domains $mergedDomains -Apps $mergedApps
+    return [pscustomobject]@{
+        Previous = $current
+        Current  = $saved
+    }
 }
 
 function Remove-BypassEntries {
@@ -536,7 +540,6 @@ function Remove-BypassEntries {
         $norm = Normalize-BypassDomainEntry $d
         if ($norm) {
             $remDomSet[$norm.ToLowerInvariant()] = $true
-            # Also match bare vs full: prefix if user omitted it on removal
             $bare = $norm -replace '^full:', ''
             $remDomSet[$bare.ToLowerInvariant()] = $true
             $remDomSet["full:$($bare.ToLowerInvariant())"] = $true
@@ -553,8 +556,12 @@ function Remove-BypassEntries {
 
     $keptDomains = @($current.Domains | Where-Object { -not $remDomSet.ContainsKey($_.ToLowerInvariant()) })
     $keptApps    = @($current.Apps    | Where-Object { -not $remAppSet.ContainsKey($_.ToLowerInvariant()) })
+    $saved = Save-BypassConfig -Domains $keptDomains -Apps $keptApps
 
-    return (Save-BypassConfig -Domains $keptDomains -Apps $keptApps)
+    return [pscustomobject]@{
+        Previous = $current
+        Current  = $saved
+    }
 }
 
 function Build-BypassRuleLists($BypassCfg) {
@@ -588,18 +595,97 @@ function Build-BypassRuleLists($BypassCfg) {
     }
 }
 
-function Merge-BypassRulesIntoConfigObject([object]$CfgObj) {
+function Remove-ManagedBypassItemsFromRule {
+    param(
+        [object]$Rule,
+        [string]$ActionKey,
+        [string]$ActionTarget,
+        [hashtable]$KnownExactSet,
+        [hashtable]$KnownSuffixSet,
+        [hashtable]$KnownProcNameSet,
+        [hashtable]$KnownProcPathSet
+    )
+    if ($null -eq $Rule) { return $null }
+    $props = @($Rule.PSObject.Properties.Name)
+
+    # Clean up any legacy rule that had _managed_by
+    if ($props -contains "_managed_by") { return $null }
+
+    # Only touch simple direct rules matching ActionKey == ActionTarget with no extra conditions
+    if ($props -notcontains $ActionKey) { return $Rule }
+    if ("$($Rule.$ActionKey)" -ne $ActionTarget) { return $Rule }
+
+    $allowedKeys = @($ActionKey, "domain", "domain_suffix", "process_name", "process_path")
+    foreach ($p in $props) {
+        if ($allowedKeys -notcontains $p) {
+            return $Rule
+        }
+    }
+
+    $matcherKeys = @("domain", "domain_suffix", "process_name", "process_path")
+    $hasAnyMatcher = $false
+    foreach ($mk in $matcherKeys) {
+        if ($props -contains $mk) { $hasAnyMatcher = $true }
+    }
+    if (-not $hasAnyMatcher) { return $Rule }
+
+    $cloned = [ordered]@{}
+    $cloned[$ActionKey] = $ActionTarget
+    $remainingMatchers = 0
+
+    if ($props -contains "domain") {
+        $kept = @($Rule.domain | Where-Object { -not $KnownExactSet.ContainsKey("$_".ToLowerInvariant()) })
+        if ($kept.Count -gt 0) {
+            $cloned["domain"] = $kept
+            $remainingMatchers += $kept.Count
+        }
+    }
+    if ($props -contains "domain_suffix") {
+        $kept = @($Rule.domain_suffix | Where-Object { -not $KnownSuffixSet.ContainsKey("$_".ToLowerInvariant()) })
+        if ($kept.Count -gt 0) {
+            $cloned["domain_suffix"] = $kept
+            $remainingMatchers += $kept.Count
+        }
+    }
+    if ($props -contains "process_name") {
+        $kept = @($Rule.process_name | Where-Object { -not $KnownProcNameSet.ContainsKey("$_".ToLowerInvariant()) })
+        if ($kept.Count -gt 0) {
+            $cloned["process_name"] = $kept
+            $remainingMatchers += $kept.Count
+        }
+    }
+    if ($props -contains "process_path") {
+        $kept = @($Rule.process_path | Where-Object { -not $KnownProcPathSet.ContainsKey("$_".ToLowerInvariant()) })
+        if ($kept.Count -gt 0) {
+            $cloned["process_path"] = $kept
+            $remainingMatchers += $kept.Count
+        }
+    }
+
+    if ($remainingMatchers -eq 0) { return $null }
+    return [pscustomobject]$cloned
+}
+
+function Merge-BypassRulesIntoConfigObject {
+    param(
+        [Parameter(Mandatory = $true)][object]$CfgObj,
+        [object]$PreviousBypass = $null
+    )
     $bypass = Get-BypassConfig
     $lists  = Build-BypassRuleLists $bypass
 
-    # Helper to detect rules previously injected by this manager
-    $isManagedRule = {
-        param($rule)
-        if ($null -eq $rule) { return $false }
-        $props = $rule.PSObject.Properties.Name
-        if ($props -contains "_managed_by" -and $rule._managed_by -eq "singbox-installer-bypass") { return $true }
-        if ($props -contains "rule_set" -and ($rule.rule_set -contains "singbox-installer-bypass")) { return $true }
-        return $false
+    $knownExactSet    = @{}
+    $knownSuffixSet   = @{}
+    $knownProcNameSet = @{}
+    $knownProcPathSet = @{}
+
+    foreach ($cfgToIndex in @($PreviousBypass, $bypass)) {
+        if ($null -eq $cfgToIndex) { continue }
+        $idxLists = Build-BypassRuleLists $cfgToIndex
+        foreach ($x in $idxLists.ExactDomains)  { $knownExactSet[$x.ToLowerInvariant()]    = $true }
+        foreach ($x in $idxLists.SuffixDomains) { $knownSuffixSet[$x.ToLowerInvariant()]   = $true }
+        foreach ($x in $idxLists.ProcNames)     { $knownProcNameSet[$x.ToLowerInvariant()] = $true }
+        foreach ($x in $idxLists.ProcPaths)     { $knownProcPathSet[$x.ToLowerInvariant()] = $true }
     }
 
     # --- 1. Update dns.rules (resolve bypassed domains & apps via direct_dns) ---
@@ -615,24 +701,25 @@ function Merge-BypassRulesIntoConfigObject([object]$CfgObj) {
 
         $existingDnsRules = @()
         if ($CfgObj.dns.rules) {
-            $existingDnsRules = @($CfgObj.dns.rules | Where-Object { -not (& $isManagedRule $_) })
+            foreach ($r in $CfgObj.dns.rules) {
+                $cleaned = Remove-ManagedBypassItemsFromRule -Rule $r -ActionKey "server" -ActionTarget $directDnsTag `
+                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet `
+                    -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet
+                if ($null -ne $cleaned) {
+                    $existingDnsRules += $cleaned
+                }
+            }
         }
 
         $newDnsRules = @()
         if ($lists.HasDomains) {
-            $domDnsRule = [ordered]@{
-                _managed_by = "singbox-installer-bypass"
-                server      = $directDnsTag
-            }
+            $domDnsRule = [ordered]@{ server = $directDnsTag }
             if ($lists.ExactDomains.Count -gt 0)  { $domDnsRule["domain"]        = $lists.ExactDomains }
             if ($lists.SuffixDomains.Count -gt 0) { $domDnsRule["domain_suffix"] = $lists.SuffixDomains }
             $newDnsRules += [pscustomobject]$domDnsRule
         }
         if ($lists.HasApps) {
-            $appDnsRule = [ordered]@{
-                _managed_by = "singbox-installer-bypass"
-                server      = $directDnsTag
-            }
+            $appDnsRule = [ordered]@{ server = $directDnsTag }
             if ($lists.ProcNames.Count -gt 0) { $appDnsRule["process_name"] = $lists.ProcNames }
             if ($lists.ProcPaths.Count -gt 0) { $appDnsRule["process_path"] = $lists.ProcPaths }
             $newDnsRules += [pscustomobject]$appDnsRule
@@ -651,30 +738,31 @@ function Merge-BypassRulesIntoConfigObject([object]$CfgObj) {
 
         $existingRouteRules = @()
         if ($CfgObj.route.rules) {
-            $existingRouteRules = @($CfgObj.route.rules | Where-Object { -not (& $isManagedRule $_) })
+            foreach ($r in $CfgObj.route.rules) {
+                $cleaned = Remove-ManagedBypassItemsFromRule -Rule $r -ActionKey "outbound" -ActionTarget $directOutTag `
+                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet `
+                    -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet
+                if ($null -ne $cleaned) {
+                    $existingRouteRules += $cleaned
+                }
+            }
         }
 
         $managedRouteRules = @()
         if ($lists.HasDomains) {
-            $domRouteRule = [ordered]@{
-                _managed_by = "singbox-installer-bypass"
-                outbound    = $directOutTag
-            }
+            $domRouteRule = [ordered]@{ outbound = $directOutTag }
             if ($lists.ExactDomains.Count -gt 0)  { $domRouteRule["domain"]        = $lists.ExactDomains }
             if ($lists.SuffixDomains.Count -gt 0) { $domRouteRule["domain_suffix"] = $lists.SuffixDomains }
             $managedRouteRules += [pscustomobject]$domRouteRule
         }
         if ($lists.HasApps) {
-            $appRouteRule = [ordered]@{
-                _managed_by = "singbox-installer-bypass"
-                outbound    = $directOutTag
-            }
+            $appRouteRule = [ordered]@{ outbound = $directOutTag }
             if ($lists.ProcNames.Count -gt 0) { $appRouteRule["process_name"] = $lists.ProcNames }
             if ($lists.ProcPaths.Count -gt 0) { $appRouteRule["process_path"] = $lists.ProcPaths }
             $managedRouteRules += [pscustomobject]$appRouteRule
         }
 
-        # Insert before any catch-all port_range 0:65535 rule if present, otherwise append at end (before route.final)
+        # Insert before any catch-all port_range 0:65535 rule if present, otherwise append before route.final
         $rebuiltRouteRules = @()
         $inserted = $false
         foreach ($r in $existingRouteRules) {
@@ -698,13 +786,14 @@ function Merge-BypassRulesIntoConfigObject([object]$CfgObj) {
 function Apply-BypassRulesToConfigFile {
     param(
         [Parameter(Mandatory = $true)][string]$ConfigFilePath,
+        [object]$PreviousBypass = $null,
         [switch]$InPlaceLiveReload
     )
     if (-not (Test-Path $ConfigFilePath)) { return }
 
     $rawJson = Get-Content -Path $ConfigFilePath -Raw -Encoding UTF8
     $cfgObj  = $rawJson | ConvertFrom-Json -ErrorAction Stop
-    $updatedObj = Merge-BypassRulesIntoConfigObject $cfgObj
+    $updatedObj = Merge-BypassRulesIntoConfigObject -CfgObj $cfgObj -PreviousBypass $PreviousBypass
     $newJson = $updatedObj | ConvertTo-Json -Depth 16
 
     if ($InPlaceLiveReload) {
@@ -777,9 +866,9 @@ function Manage-BypassInteractive {
             "1" {
                 $raw = Read-Host "Enter domain(s) separated by commas (prefix 'full:' for exact host match)"
                 if (-not [string]::IsNullOrWhiteSpace($raw)) {
-                    $null = Add-BypassEntries -DomainsToAdd @($raw)
+                    $res = Add-BypassEntries -DomainsToAdd @($raw)
                     if (Test-Path $TargetConfig) {
-                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $res.Previous -InPlaceLiveReload
                     } else {
                         Write-Ok "Saved bypass domain(s) to $BypassStoreFile (will apply when config.json is installed)."
                     }
@@ -788,9 +877,9 @@ function Manage-BypassInteractive {
             "2" {
                 $raw = Read-Host "Enter application executable name(s) or full path(s) separated by commas"
                 if (-not [string]::IsNullOrWhiteSpace($raw)) {
-                    $null = Add-BypassEntries -AppsToAdd @($raw)
+                    $res = Add-BypassEntries -AppsToAdd @($raw)
                     if (Test-Path $TargetConfig) {
-                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $res.Previous -InPlaceLiveReload
                     } else {
                         Write-Ok "Saved bypass application(s) to $BypassStoreFile (will apply when config.json is installed)."
                     }
@@ -820,9 +909,9 @@ function Manage-BypassInteractive {
                             }
                         }
                         if ($chosenApps.Count -gt 0) {
-                            $null = Add-BypassEntries -AppsToAdd $chosenApps
+                            $res = Add-BypassEntries -AppsToAdd $chosenApps
                             if (Test-Path $TargetConfig) {
-                                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $res.Previous -InPlaceLiveReload
                             } else {
                                 Write-Ok "Saved $($chosenApps -join ', ') to $BypassStoreFile."
                             }
@@ -833,9 +922,9 @@ function Manage-BypassInteractive {
             "4" {
                 $raw = Read-Host "Enter domain(s) to remove (comma-separated)"
                 if (-not [string]::IsNullOrWhiteSpace($raw)) {
-                    $null = Remove-BypassEntries -DomainsToRemove @($raw)
+                    $res = Remove-BypassEntries -DomainsToRemove @($raw)
                     if (Test-Path $TargetConfig) {
-                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $res.Previous -InPlaceLiveReload
                     } else {
                         Write-Ok "Updated $BypassStoreFile."
                     }
@@ -844,9 +933,9 @@ function Manage-BypassInteractive {
             "5" {
                 $raw = Read-Host "Enter application(s) to remove (comma-separated)"
                 if (-not [string]::IsNullOrWhiteSpace($raw)) {
-                    $null = Remove-BypassEntries -AppsToRemove @($raw)
+                    $res = Remove-BypassEntries -AppsToRemove @($raw)
                     if (Test-Path $TargetConfig) {
-                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $res.Previous -InPlaceLiveReload
                     } else {
                         Write-Ok "Updated $BypassStoreFile."
                     }
@@ -855,9 +944,10 @@ function Manage-BypassInteractive {
             "6" {
                 $confirm = Read-Host "Type YES to clear all bypass domains and applications"
                 if ($confirm -eq "YES") {
+                    $prev = Get-BypassConfig
                     $null = Save-BypassConfig -Domains @() -Apps @()
                     if (Test-Path $TargetConfig) {
-                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                        Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $prev -InPlaceLiveReload
                     } else {
                         Write-Ok "Cleared all bypass rules."
                     }
@@ -1208,19 +1298,13 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         }
     }
     if ($lists.HasDomains) {
-        $domDns = [ordered]@{
-            _managed_by = "singbox-installer-bypass"
-            server      = "direct_dns"
-        }
+        $domDns = [ordered]@{ server = "direct_dns" }
         if ($lists.ExactDomains.Count -gt 0)  { $domDns["domain"]        = $lists.ExactDomains }
         if ($lists.SuffixDomains.Count -gt 0) { $domDns["domain_suffix"] = $lists.SuffixDomains }
         $dnsRules += $domDns
     }
     if ($lists.HasApps) {
-        $appDns = [ordered]@{
-            _managed_by = "singbox-installer-bypass"
-            server      = "direct_dns"
-        }
+        $appDns = [ordered]@{ server = "direct_dns" }
         if ($lists.ProcNames.Count -gt 0) { $appDns["process_name"] = $lists.ProcNames }
         if ($lists.ProcPaths.Count -gt 0) { $appDns["process_path"] = $lists.ProcPaths }
         $dnsRules += $appDns
@@ -1269,19 +1353,13 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     )
 
     if ($lists.HasDomains) {
-        $domRoute = [ordered]@{
-            _managed_by = "singbox-installer-bypass"
-            outbound    = "direct"
-        }
+        $domRoute = [ordered]@{ outbound = "direct" }
         if ($lists.ExactDomains.Count -gt 0)  { $domRoute["domain"]        = $lists.ExactDomains }
         if ($lists.SuffixDomains.Count -gt 0) { $domRoute["domain_suffix"] = $lists.SuffixDomains }
         $routeRules += $domRoute
     }
     if ($lists.HasApps) {
-        $appRoute = [ordered]@{
-            _managed_by = "singbox-installer-bypass"
-            outbound    = "direct"
-        }
+        $appRoute = [ordered]@{ outbound = "direct" }
         if ($lists.ProcNames.Count -gt 0) { $appRoute["process_name"] = $lists.ProcNames }
         if ($lists.ProcPaths.Count -gt 0) { $appRoute["process_path"] = $lists.ProcPaths }
         $routeRules += $appRoute
@@ -2320,10 +2398,10 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             if ((-not $BypassDomains -or $BypassDomains.Count -eq 0) -and (-not $BypassApps -or $BypassApps.Count -eq 0)) {
                 throw "Specify -BypassDomains and/or -BypassApps to add."
             }
-            $saved = Add-BypassEntries -DomainsToAdd $BypassDomains -AppsToAdd $BypassApps
-            Write-Ok "Saved bypass rules ($($saved.Domains.Count) domain(s), $($saved.Apps.Count) app(s))."
+            $res = Add-BypassEntries -DomainsToAdd $BypassDomains -AppsToAdd $BypassApps
+            Write-Ok "Saved bypass rules ($($res.Current.Domains.Count) domain(s), $($res.Current.Apps.Count) app(s))."
             if (Test-Path $TargetConfig) {
-                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $res.Previous -InPlaceLiveReload
             }
             Show-BypassSummary
         }
@@ -2332,10 +2410,10 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             if ((-not $BypassDomains -or $BypassDomains.Count -eq 0) -and (-not $BypassApps -or $BypassApps.Count -eq 0)) {
                 throw "Specify -BypassDomains and/or -BypassApps to remove."
             }
-            $saved = Remove-BypassEntries -DomainsToRemove $BypassDomains -AppsToRemove $BypassApps
-            Write-Ok "Updated bypass rules ($($saved.Domains.Count) domain(s), $($saved.Apps.Count) app(s) remaining)."
+            $res = Remove-BypassEntries -DomainsToRemove $BypassDomains -AppsToRemove $BypassApps
+            Write-Ok "Updated bypass rules ($($res.Current.Domains.Count) domain(s), $($res.Current.Apps.Count) app(s) remaining)."
             if (Test-Path $TargetConfig) {
-                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -InPlaceLiveReload
+                Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $res.Previous -InPlaceLiveReload
             }
             Show-BypassSummary
         }
