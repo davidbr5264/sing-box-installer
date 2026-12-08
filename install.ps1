@@ -51,7 +51,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.6"
+$ScriptVersion      = "2.3.7"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -1166,7 +1166,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         [ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" },
         [ordered]@{ port = @(53); action = "hijack-dns"; process_name = @("sing-box.exe") },
         [ordered]@{ outbound = "direct"; process_name = @("sing-box.exe") },
-        [ordered]@{ port = @(853); action = "reject"; method = "drop" },
+        [ordered]@{ port = @(853); action = "reject" },
         [ordered]@{
             ip_cidr = @(
                 "1.1.1.1/32", "1.0.0.1/32",
@@ -1176,9 +1176,8 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
                 "2001:4860:4860::8888/128", "2001:4860:4860::8844/128",
                 "2620:fe::fe/128", "2620:fe::9/128"
             )
-            port   = @(53, 443, 853)
+            port   = @(53, 853)
             action = "reject"
-            method = "drop"
         },
         [ordered]@{
             type   = "logical"
