@@ -39,6 +39,16 @@ param(
     [switch]$PreRelease,
 
     [Parameter(Mandatory = $false)]
+    [ValidateSet("cloudflare", "quad9", "google", "local")]
+    [string]$DirectDns = "cloudflare",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$EnableIpv6,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$EnableMux,
+
+    [Parameter(Mandatory = $false)]
     [switch]$AllowInsecureTls,
 
     [Parameter(Mandatory = $false)]
@@ -51,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.7"
+$ScriptVersion      = "2.3.8"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -99,6 +109,9 @@ if (-not $isAdmin) {
         if ($VlessUrl)                            { $argList += " -VlessUrl `"$VlessUrl`"" }
         if ($flatDomains.Count -gt 0)             { $argList += " -BypassDomains " + (($flatDomains | ForEach-Object { "`"$_`"" }) -join ",") }
         if ($flatApps.Count -gt 0)                { $argList += " -BypassApps "    + (($flatApps    | ForEach-Object { "`"$_`"" }) -join ",") }
+        if ($DirectDns -ne "cloudflare")               { $argList += " -DirectDns `"$DirectDns`"" }
+        if ($EnableIpv6)                          { $argList += " -EnableIpv6" }
+        if ($EnableMux)                           { $argList += " -EnableMux" }
         if ($PreRelease)                          { $argList += " -PreRelease" }
         if ($AllowInsecureTls)                    { $argList += " -AllowInsecureTls" }
         if ($InstallDir -ne $DefaultInstallDir)   { $argList += " -InstallDir `"$InstallDir`"" }
@@ -114,6 +127,9 @@ if (-not $isAdmin) {
         if ($VlessUrl)                            { $parts += "-VlessUrl '$(& $esc $VlessUrl)'" }
         if ($flatDomains.Count -gt 0)             { $parts += "-BypassDomains @(" + (($flatDomains | ForEach-Object { "'$(& $esc $_)'" }) -join ",") + ")" }
         if ($flatApps.Count -gt 0)                { $parts += "-BypassApps @("    + (($flatApps    | ForEach-Object { "'$(& $esc $_)'" }) -join ",") + ")" }
+        if ($DirectDns -ne "cloudflare")               { $parts += "-DirectDns '$(& $esc $DirectDns)'" }
+        if ($EnableIpv6)                          { $parts += "-EnableIpv6" }
+        if ($EnableMux)                           { $parts += "-EnableMux" }
         if ($PreRelease)                          { $parts += "-PreRelease" }
         if ($AllowInsecureTls)                    { $parts += "-AllowInsecureTls" }
         if ($InstallDir -ne $DefaultInstallDir)   { $parts += "-InstallDir '$(& $esc $InstallDir)'" }
@@ -586,6 +602,9 @@ function Merge-BypassRulesIntoConfigObject {
         $dnsProps = @($CfgObj.dns.PSObject.Properties.Name)
         if ($dnsProps -contains "independent_cache") { $CfgObj.dns.PSObject.Properties.Remove("independent_cache") }
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "reverse_mapping" -Value $true -Force
+        if (-not $EnableIpv6) {
+            $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "strategy" -Value "ipv4_only" -Force
+        }
         if ($dnsProps -notcontains "client_subnet") {
             $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "client_subnet" -Value "0.0.0.0/0" -Force
         }
@@ -599,8 +618,9 @@ function Merge-BypassRulesIntoConfigObject {
                 }
                 if (("$($srv.type)" -in @("https", "tls", "quic", "h3")) -and ($sProps -notcontains "tls")) {
                     $sniHint = switch ("$($srv.server)") {
-                        { $_ -in @("1.1.1.1", "1.0.0.1") } { "cloudflare-dns.com" }
-                        { $_ -in @("8.8.8.8", "8.8.4.4") } { "dns.google" }
+                        { $_ -in @("1.1.1.1", "1.0.0.1") }           { "cloudflare-dns.com" }
+                        { $_ -in @("8.8.8.8", "8.8.4.4") }           { "dns.google" }
+                        { $_ -in @("9.9.9.9", "149.112.112.112") }   { "dns.quad9.net" }
                         default { "$($srv.server)" }
                     }
                     $srv | Add-Member -MemberType NoteProperty -Name "tls" -Value ([pscustomobject]([ordered]@{
@@ -638,6 +658,15 @@ function Merge-BypassRulesIntoConfigObject {
         }
         $newDnsRules = New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget $directDnsTag -IncludeRouteAction
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($prefixDnsRules + $existingDnsRules + $newDnsRules) -Force
+    }
+
+    if (-not $EnableIpv6 -and $CfgObj.inbounds) {
+        foreach ($inb in $CfgObj.inbounds) {
+            if ($inb.type -eq "tun" -and $inb.address) {
+                $ipv4Addrs = @($inb.address | Where-Object { "$_" -notmatch ':' })
+                if ($ipv4Addrs.Count -gt 0) { $inb.address = $ipv4Addrs }
+            }
+        }
     }
 
     if ($CfgObj.route) {
@@ -1073,7 +1102,7 @@ function Convert-VlessUriToOutbound {
         }
 
         $outbound["tls"] = $tls
-        if (-not $flow -and ($netType -in @("tcp", "ws", "httpupgrade"))) {
+        if ($EnableMux -and -not $flow -and ($netType -in @("tcp", "ws", "httpupgrade"))) {
             $outbound["multiplex"] = [ordered]@{ enabled = $true; protocol = "h2mux"; max_connections = 4; min_streams = 4; padding = $true }
         }
     }
@@ -1187,20 +1216,53 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         },
         [ordered]@{ outbound = "direct"; ip_is_private = $true }
     )
+    if (-not $EnableIpv6) {
+        $routeRules += [ordered]@{ ip_version = 6; action = "reject" }
+    }
     $routeRules += @(New-BypassRuleEntries -Lists $lists -ActionKey "outbound" -ActionTarget "direct")
+
+    $directDnsServers = switch ($DirectDns) {
+        "quad9" {
+            @(
+                (New-DoHServer -Tag "direct_dns"        -ServerIp "9.9.9.9" -Sni "dns.quad9.net"),
+                (New-DoHServer -Tag "direct_dns_backup" -ServerIp "149.112.112.112" -Sni "dns.quad9.net")
+            )
+        }
+        "google" {
+            @(
+                (New-DoHServer -Tag "direct_dns"        -ServerIp "8.8.8.8" -Sni "dns.google"),
+                (New-DoHServer -Tag "direct_dns_backup" -ServerIp "8.8.4.4" -Sni "dns.google")
+            )
+        }
+        "local" {
+            @(
+                [ordered]@{ type = "local"; tag = "direct_dns" },
+                (New-DoHServer -Tag "direct_dns_backup" -ServerIp "1.1.1.1" -Sni "cloudflare-dns.com")
+            )
+        }
+        default {
+            @(
+                (New-DoHServer -Tag "direct_dns"        -ServerIp "1.1.1.1" -Sni "cloudflare-dns.com"),
+                (New-DoHServer -Tag "direct_dns_backup" -ServerIp "1.0.0.1" -Sni "cloudflare-dns.com")
+            )
+        }
+    }
+
+    $dnsServers = @($directDnsServers) + @(
+        (New-DoHServer -Tag "remote_dns"        -ServerIp "8.8.8.8" -Sni "dns.google" -Detour "proxy"),
+        (New-DoHServer -Tag "remote_dns_backup" -ServerIp "8.8.4.4" -Sni "dns.google" -Detour "proxy")
+    )
+
+    $dnsStrategy = if ($EnableIpv6) { "prefer_ipv4" } else { "ipv4_only" }
+    $tunAddress  = if ($EnableIpv6) { @("172.18.0.1/30", "fdfe:dcba:9876::1/126") } else { @("172.18.0.1/30") }
 
     $configObj = [ordered]@{
         log = [ordered]@{ level = "warn"; timestamp = $true }
         dns = [ordered]@{
-            servers = @(
-                (New-DoHServer -Tag "direct_dns"        -ServerIp "1.1.1.1" -Sni "cloudflare-dns.com"),
-                (New-DoHServer -Tag "direct_dns_backup" -ServerIp "1.0.0.1" -Sni "cloudflare-dns.com"),
-                (New-DoHServer -Tag "remote_dns"        -ServerIp "8.8.8.8" -Sni "dns.google" -Detour "proxy"),
-                (New-DoHServer -Tag "remote_dns_backup" -ServerIp "8.8.4.4" -Sni "dns.google" -Detour "proxy")
-            )
+            servers         = $dnsServers
             rules           = $dnsRules
             final           = "remote_dns"
-            strategy        = "prefer_ipv4"
+            strategy        = $dnsStrategy
             client_subnet   = "0.0.0.0/0"
             reverse_mapping = $true
         }
@@ -1209,7 +1271,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
                 type                     = "tun"
                 tag                      = "singbox_tun"
                 interface_name           = "singbox_tun"
-                address                  = @("172.18.0.1/30", "fdfe:dcba:9876::1/126")
+                address                  = $tunAddress
                 mtu                      = 1400
                 stack                    = "mixed"
                 auto_route               = $true
@@ -1431,6 +1493,9 @@ function Restart-ManagerScript {
     Start-Sleep -Milliseconds 600
 
     $reloadArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$LocalScript`"")
+    if ($DirectDns -ne "cloudflare")                 { $reloadArgs += @("-DirectDns", "`"$DirectDns`"") }
+    if ($EnableIpv6)                            { $reloadArgs += "-EnableIpv6" }
+    if ($EnableMux)                             { $reloadArgs += "-EnableMux" }
     if ($PreRelease)                            { $reloadArgs += "-PreRelease" }
     if ($AllowInsecureTls)                      { $reloadArgs += "-AllowInsecureTls" }
     if ($InstallDir -ne $DefaultInstallDir)     { $reloadArgs += @("-InstallDir", "`"$InstallDir`"") }
