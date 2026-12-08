@@ -61,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.8"
+$ScriptVersion      = "2.3.9"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -300,6 +300,16 @@ function Get-SingBoxBinaryVersion([string]$BinaryPath) {
 }
 
 function Get-InstalledSingBoxVersion { return Get-SingBoxBinaryVersion -BinaryPath $ExePath }
+
+function Test-SingBoxVersionAtLeast([int]$Major, [int]$Minor) {
+    $verStr = Get-InstalledSingBoxVersion
+    if (-not $verStr) { return $false }
+    if ($verStr -match '^(\d+)\.(\d+)') {
+        $vMaj = [int]$Matches[1]; $vMin = [int]$Matches[2]
+        return (($vMaj -gt $Major) -or ($vMaj -eq $Major -and $vMin -ge $Minor))
+    }
+    return $false
+}
 
 function Get-ReleaseChannel {
     if ($PreRelease) { return "prerelease" }
@@ -602,6 +612,9 @@ function Merge-BypassRulesIntoConfigObject {
         $dnsProps = @($CfgObj.dns.PSObject.Properties.Name)
         if ($dnsProps -contains "independent_cache") { $CfgObj.dns.PSObject.Properties.Remove("independent_cache") }
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "reverse_mapping" -Value $true -Force
+        if (-not $CfgObj.dns.disable_cache -and -not $CfgObj.dns.disable_expire) {
+            $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "optimistic" -Value $true -Force
+        }
         if (-not $EnableIpv6) {
             $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "strategy" -Value "ipv4_only" -Force
         }
@@ -660,11 +673,17 @@ function Merge-BypassRulesIntoConfigObject {
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($prefixDnsRules + $existingDnsRules + $newDnsRules) -Force
     }
 
-    if (-not $EnableIpv6 -and $CfgObj.inbounds) {
+    if ($CfgObj.inbounds) {
+        $is115Plus = Test-SingBoxVersionAtLeast -Major 1 -Minor 15
         foreach ($inb in $CfgObj.inbounds) {
-            if ($inb.type -eq "tun" -and $inb.address) {
-                $ipv4Addrs = @($inb.address | Where-Object { "$_" -notmatch ':' })
-                if ($ipv4Addrs.Count -gt 0) { $inb.address = $ipv4Addrs }
+            if ($inb.type -eq "tun") {
+                $inbProps = @($inb.PSObject.Properties.Name)
+                if ($inbProps -contains "endpoint_independent_nat") { $inb.PSObject.Properties.Remove("endpoint_independent_nat") }
+                if ($is115Plus -and ($inbProps -contains "stack")) { $inb.PSObject.Properties.Remove("stack") }
+                if (-not $EnableIpv6 -and $inb.address) {
+                    $ipv4Addrs = @($inb.address | Where-Object { "$_" -notmatch ':' })
+                    if ($ipv4Addrs.Count -gt 0) { $inb.address = $ipv4Addrs }
+                }
             }
         }
     }
@@ -1014,6 +1033,10 @@ function Convert-VlessUriToOutbound {
         uuid            = $uuid
         packet_encoding = "xudp"
     }
+    $serverIpObj = $null
+    if (-not [System.Net.IPAddress]::TryParse($server, [ref]$serverIpObj)) {
+        $outbound["domain_resolver"] = "direct_dns"
+    }
     if ($flow -and ($netType -eq "tcp") -and ($security -in @("tls", "reality"))) { $outbound["flow"] = $flow }
 
     switch ($netType) {
@@ -1256,6 +1279,19 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     $dnsStrategy = if ($EnableIpv6) { "prefer_ipv4" } else { "ipv4_only" }
     $tunAddress  = if ($EnableIpv6) { @("172.18.0.1/30", "fdfe:dcba:9876::1/126") } else { @("172.18.0.1/30") }
 
+    $tunInbound = [ordered]@{
+        type           = "tun"
+        tag            = "singbox_tun"
+        interface_name = "singbox_tun"
+        address        = $tunAddress
+        mtu            = 1400
+        auto_route     = $true
+        strict_route   = $true
+    }
+    if (-not (Test-SingBoxVersionAtLeast -Major 1 -Minor 15)) {
+        $tunInbound["stack"] = "mixed"
+    }
+
     $configObj = [ordered]@{
         log = [ordered]@{ level = "warn"; timestamp = $true }
         dns = [ordered]@{
@@ -1264,21 +1300,10 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
             final           = "remote_dns"
             strategy        = $dnsStrategy
             client_subnet   = "0.0.0.0/0"
+            optimistic      = $true
             reverse_mapping = $true
         }
-        inbounds = @(
-            [ordered]@{
-                type                     = "tun"
-                tag                      = "singbox_tun"
-                interface_name           = "singbox_tun"
-                address                  = $tunAddress
-                mtu                      = 1400
-                stack                    = "mixed"
-                auto_route               = $true
-                strict_route             = $true
-                endpoint_independent_nat = $true
-            }
-        )
+        inbounds = @($tunInbound)
         outbounds = $outbounds
         route = [ordered]@{
             auto_detect_interface   = $true
@@ -1286,6 +1311,12 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
             default_domain_resolver = "direct_dns"
             rules                   = $routeRules
             final                   = "proxy"
+        }
+        experimental = [ordered]@{
+            cache_file = [ordered]@{
+                enabled   = $true
+                store_dns = $true
+            }
         }
     }
 
