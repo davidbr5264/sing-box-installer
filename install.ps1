@@ -61,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.3.9"
+$ScriptVersion      = "2.4.0"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -850,7 +850,7 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
         if ($cfg.dns -and $cfg.dns.servers) {
             foreach ($s in $cfg.dns.servers) {
                 if ($s.type -eq "udp") { $hasUdp = $true }
-                if ($s.tag -eq "remote_dns" -and $s.tls -and $s.tls.min_version -eq "1.3" -and $s.tls.utls -and $s.tls.utls.enabled) {
+                if ($s.tag -eq "remote_dns" -and ($s.type -in @("tls", "https")) -and $s.tls -and $s.tls.min_version -eq "1.3" -and $s.tls.utls -and $s.tls.utls.enabled) {
                     $dohTlsHardened = $true
                 }
             }
@@ -1025,17 +1025,24 @@ function Convert-VlessUriToOutbound {
     $flow     = if ($q.ContainsKey("flow")) { $q["flow"].Trim() } else { "" }
     if ($flow -eq "xtls-rprx-vision-udp443") { $flow = "xtls-rprx-vision" }
 
+    $dnsStrategyForDial = if ($EnableIpv6) { "prefer_ipv4" } else { "ipv4_only" }
     $outbound = [ordered]@{
-        type            = "vless"
-        tag             = $Tag
-        server          = $server
-        server_port     = $port
-        uuid            = $uuid
-        packet_encoding = "xudp"
+        type                    = "vless"
+        tag                     = $Tag
+        server                  = $server
+        server_port             = $port
+        uuid                    = $uuid
+        packet_encoding         = "xudp"
+        connect_timeout         = "5s"
+        tcp_keep_alive          = "15s"
+        tcp_keep_alive_interval = "15s"
     }
     $serverIpObj = $null
     if (-not [System.Net.IPAddress]::TryParse($server, [ref]$serverIpObj)) {
-        $outbound["domain_resolver"] = "direct_dns"
+        $outbound["domain_resolver"] = [ordered]@{
+            server   = "direct_dns"
+            strategy = $dnsStrategyForDial
+        }
     }
     if ($flow -and ($netType -eq "tcp") -and ($security -in @("tls", "reality"))) { $outbound["flow"] = $flow }
 
@@ -1064,12 +1071,22 @@ function Convert-VlessUriToOutbound {
         }
         "grpc" {
             $svcName = if ($q.ContainsKey("servicename") -and $q["servicename"]) { $q["servicename"] } elseif ($q.ContainsKey("path") -and $q["path"]) { $q["path"].TrimStart('/') } else { "" }
-            $transport = [ordered]@{ type = "grpc" }
+            $transport = [ordered]@{
+                type                  = "grpc"
+                idle_timeout          = "15s"
+                ping_timeout          = "10s"
+                permit_without_stream = $true
+            }
             if ($svcName) { $transport["service_name"] = $svcName }
             $outbound["transport"] = $transport
         }
         { $_ -in @("http", "h2") } {
-            $transport = [ordered]@{ type = "http"; path = $(if ($q.ContainsKey("path") -and $q["path"]) { $q["path"] } else { "/" }) }
+            $transport = [ordered]@{
+                type         = "http"
+                path         = $(if ($q.ContainsKey("path") -and $q["path"]) { $q["path"] } else { "/" })
+                idle_timeout = "15s"
+                ping_timeout = "10s"
+            }
             if ($q.ContainsKey("host") -and $q["host"]) {
                 $transport["host"] = @($q["host"] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
             }
@@ -1149,10 +1166,31 @@ function Extract-VlessLinksFromText([string]$RawText) {
 
 function New-DoHServer([string]$Tag, [string]$ServerIp, [string]$Sni, [string]$Detour = "") {
     $srv = [ordered]@{
-        type   = "https"
-        tag    = $Tag
-        server = $ServerIp
-        path   = "/dns-query"
+        type                    = "https"
+        tag                     = $Tag
+        server                  = $ServerIp
+        path                    = "/dns-query"
+        connect_timeout         = "5s"
+        tcp_keep_alive          = "15s"
+        tcp_keep_alive_interval = "15s"
+    }
+    if ($Detour) { $srv["detour"] = $Detour }
+    $srv["tls"] = [ordered]@{
+        enabled     = $true
+        server_name = $Sni
+        min_version = "1.3"
+        utls        = [ordered]@{ enabled = $true; fingerprint = "chrome" }
+    }
+    return $srv
+}
+
+function New-DoTServer([string]$Tag, [string]$ServerIp, [string]$Sni, [string]$Detour = "", [int]$Port = 853) {
+    $srv = [ordered]@{
+        type            = "tls"
+        tag             = $Tag
+        server          = $ServerIp
+        server_port     = $Port
+        connect_timeout = "5s"
     }
     if ($Detour) { $srv["detour"] = $Detour }
     $srv["tls"] = [ordered]@{
@@ -1272,8 +1310,8 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     }
 
     $dnsServers = @($directDnsServers) + @(
-        (New-DoHServer -Tag "remote_dns"        -ServerIp "8.8.8.8" -Sni "dns.google" -Detour "proxy"),
-        (New-DoHServer -Tag "remote_dns_backup" -ServerIp "8.8.4.4" -Sni "dns.google" -Detour "proxy")
+        (New-DoTServer -Tag "remote_dns"        -ServerIp "8.8.8.8" -Sni "dns.google" -Detour "proxy"),
+        (New-DoTServer -Tag "remote_dns_backup" -ServerIp "8.8.4.4" -Sni "dns.google" -Detour "proxy")
     )
 
     $dnsStrategy = if ($EnableIpv6) { "prefer_ipv4" } else { "ipv4_only" }
@@ -1284,12 +1322,12 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         tag            = "singbox_tun"
         interface_name = "singbox_tun"
         address        = $tunAddress
-        mtu            = 1400
+        mtu            = 9000
         auto_route     = $true
         strict_route   = $true
     }
     if (-not (Test-SingBoxVersionAtLeast -Major 1 -Minor 15)) {
-        $tunInbound["stack"] = "mixed"
+        $tunInbound["stack"] = "gvisor"
     }
 
     $configObj = [ordered]@{
@@ -1308,7 +1346,10 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         route = [ordered]@{
             auto_detect_interface   = $true
             find_process            = $true
-            default_domain_resolver = "direct_dns"
+            default_domain_resolver = [ordered]@{
+                server   = "direct_dns"
+                strategy = $dnsStrategy
+            }
             rules                   = $routeRules
             final                   = "proxy"
         }
