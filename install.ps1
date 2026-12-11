@@ -61,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.4.4"
+$ScriptVersion      = "2.4.5"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -787,15 +787,24 @@ function Apply-BypassRulesToConfigFile {
         [System.IO.File]::WriteAllText($staged, $newJson, (New-Object System.Text.UTF8Encoding($false)))
         if (Test-Path $ExePath) { Test-SingBoxConfigFile $staged }
 
+        $wasRunning = ((Get-RunnerState) -eq "Running")
+        if ($wasRunning) {
+            Stop-RunnerCleanly
+        }
+
         Copy-Item -Path $ConfigFilePath -Destination $BackupConfig -Force
         Protect-SensitiveFile $BackupConfig
         Move-Item -Path $staged -Destination $ConfigFilePath -Force
         Protect-SensitiveFile $ConfigFilePath
-        Clear-WindowsDnsCacheQuietly
-        Write-Ok "Applied proxy bypass rules to $ConfigFilePath and flushed Windows DNS cache."
 
-        if ((Get-RunnerState) -eq "Running") {
-            Stop-RunnerCleanly
+        $cacheDbPath = Join-Path $InstallDir "cache.db"
+        if (Test-Path $cacheDbPath) {
+            Remove-Item -Path $cacheDbPath -Force -ErrorAction SilentlyContinue
+        }
+        Clear-WindowsDnsCacheQuietly
+        Write-Ok "Applied proxy bypass rules to $ConfigFilePath, cleared cache.db, and flushed Windows DNS cache."
+
+        if ($wasRunning) {
             Start-And-VerifyRunner
         }
     } else {
