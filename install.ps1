@@ -61,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.4.3"
+$ScriptVersion      = "2.4.4"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -528,23 +528,21 @@ function Build-BypassRuleLists($BypassCfg) {
 
 function New-BypassRuleEntries($Lists, [string]$ActionKey, [string]$ActionTarget, [switch]$IncludeRouteAction) {
     $rules = @()
-    if ($Lists.HasDomains) {
-        $r = [ordered]@{}
-        if ($IncludeRouteAction) { $r["action"] = "route" }
-        $r[$ActionKey] = $ActionTarget
-        if ($Lists.ExactDomains.Count -gt 0)  { $r["domain"]        = @($Lists.ExactDomains) }
-        if ($Lists.SuffixDomains.Count -gt 0) { $r["domain_suffix"] = @($Lists.SuffixDomains) }
-        $rules += [pscustomobject]$r
+    $addSingleMatcherRule = {
+        param([string]$FieldKey, [string[]]$Values)
+        if ($Values -and $Values.Count -gt 0) {
+            $r = [ordered]@{}
+            if ($IncludeRouteAction) { $r["action"] = "route" }
+            $r[$ActionKey] = $ActionTarget
+            $r[$FieldKey] = @($Values)
+            $rules += [pscustomobject]$r
+        }
     }
-    if ($Lists.HasApps) {
-        $r = [ordered]@{}
-        if ($IncludeRouteAction) { $r["action"] = "route" }
-        $r[$ActionKey] = $ActionTarget
-        if ($Lists.ProcNames.Count -gt 0)       { $r["process_name"]       = @($Lists.ProcNames) }
-        if ($Lists.ProcPaths.Count -gt 0)       { $r["process_path"]       = @($Lists.ProcPaths) }
-        if ($Lists.ProcPathRegexes.Count -gt 0) { $r["process_path_regex"] = @($Lists.ProcPathRegexes) }
-        $rules += [pscustomobject]$r
-    }
+    & $addSingleMatcherRule "domain"             $Lists.ExactDomains
+    & $addSingleMatcherRule "domain_suffix"      $Lists.SuffixDomains
+    & $addSingleMatcherRule "process_name"       $Lists.ProcNames
+    & $addSingleMatcherRule "process_path"       $Lists.ProcPaths
+    & $addSingleMatcherRule "process_path_regex" $Lists.ProcPathRegexes
     return $rules
 }
 
@@ -661,9 +659,19 @@ function Merge-BypassRulesIntoConfigObject {
                 }
             }
             if (-not ($CfgObj.dns.servers | Where-Object { $_.tag -eq "direct_dns" })) {
-                $fallbackSrv = $CfgObj.dns.servers | Where-Object { $_.tag -in @("direct", "local", "bootstrap_dns") } | Select-Object -First 1
-                if ($fallbackSrv) { $directDnsTag = $fallbackSrv.tag }
+                $fallbackSrv = $CfgObj.dns.servers | Where-Object { $_.tag -in @("direct", "local", "bootstrap_dns", "dns-direct", "dns_direct") } | Select-Object -First 1
+                if (-not $fallbackSrv) {
+                    $fallbackSrv = $CfgObj.dns.servers | Where-Object { (-not $_.detour) -or ("$($_.detour)" -eq $directOutTag) } | Select-Object -First 1
+                }
+                if ($fallbackSrv) {
+                    $directDnsTag = $fallbackSrv.tag
+                } else {
+                    $CfgObj.dns.servers = @($CfgObj.dns.servers) + @([pscustomobject]([ordered]@{ type = "local"; tag = "direct_dns" }))
+                    $directDnsTag = "direct_dns"
+                }
             }
+        } else {
+            $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "servers" -Value @([pscustomobject]([ordered]@{ type = "local"; tag = "direct_dns" })) -Force
         }
 
         $existingDnsRules = @(); $hasHttpsReject = $false
@@ -686,7 +694,7 @@ function Merge-BypassRulesIntoConfigObject {
             $prefixDnsRules += [pscustomobject]([ordered]@{ query_type = @("HTTPS"); action = "reject" })
         }
         $newDnsRules = New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget $directDnsTag -IncludeRouteAction
-        $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($prefixDnsRules + $existingDnsRules + $newDnsRules) -Force
+        $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($prefixDnsRules + $newDnsRules + $existingDnsRules) -Force
     }
 
     if ($CfgObj.inbounds) {
@@ -1281,6 +1289,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         }
     }
     $outbounds += $nodeOutbounds
+    $directDialStrategy = if ($EnableIpv6) { "prefer_ipv4" } else { "ipv4_only" }
     $outbounds += [ordered]@{
         type                    = "direct"
         tag                     = "direct"
@@ -1288,6 +1297,10 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         tcp_keep_alive          = "15s"
         tcp_keep_alive_interval = "15s"
         udp_fragment            = $true
+        domain_resolver         = [ordered]@{
+            server   = "direct_dns"
+            strategy = $directDialStrategy
+        }
     }
 
     $lists = Build-BypassRuleLists (Get-BypassConfig)
