@@ -61,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.4.5"
+$ScriptVersion      = "2.4.6"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -102,40 +102,40 @@ if (-not $isAdmin) {
     $flatDomains = @($BypassDomains | ForEach-Object { $_ -split '[,;\r\n]+' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $flatApps    = @($BypassApps    | ForEach-Object { $_ -split '[,;\r\n]+' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
+    $fwd = [ordered]@{}
+    if ($Action)                              { $fwd["Action"]           = $Action }
+    if ($ConfigPath)                          { $fwd["ConfigPath"]       = $ConfigPath }
+    if ($VlessUrl)                            { $fwd["VlessUrl"]         = $VlessUrl }
+    if ($flatDomains.Count -gt 0)             { $fwd["BypassDomains"]    = $flatDomains }
+    if ($flatApps.Count -gt 0)                { $fwd["BypassApps"]       = $flatApps }
+    if ($DirectDns -ne "cloudflare")          { $fwd["DirectDns"]        = $DirectDns }
+    if ($EnableIpv6)                          { $fwd["EnableIpv6"]       = $true }
+    if ($EnableMux)                           { $fwd["EnableMux"]        = $true }
+    if ($PreRelease)                          { $fwd["PreRelease"]       = $true }
+    if ($AllowInsecureTls)                    { $fwd["AllowInsecureTls"] = $true }
+    if ($InstallDir -ne $DefaultInstallDir)   { $fwd["InstallDir"]       = $InstallDir }
+    if ($ServiceName -ne $DefaultServiceName) { $fwd["ServiceName"]      = $ServiceName }
+    if ($ScriptUrl -ne $DefaultScriptUrl)     { $fwd["ScriptUrl"]        = $ScriptUrl }
+
     if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
-        $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
-        if ($Action)                              { $argList += " -Action `"$Action`"" }
-        if ($ConfigPath)                          { $argList += " -ConfigPath `"$ConfigPath`"" }
-        if ($VlessUrl)                            { $argList += " -VlessUrl `"$VlessUrl`"" }
-        if ($flatDomains.Count -gt 0)             { $argList += " -BypassDomains " + (($flatDomains | ForEach-Object { "`"$_`"" }) -join ",") }
-        if ($flatApps.Count -gt 0)                { $argList += " -BypassApps "    + (($flatApps    | ForEach-Object { "`"$_`"" }) -join ",") }
-        if ($DirectDns -ne "cloudflare")               { $argList += " -DirectDns `"$DirectDns`"" }
-        if ($EnableIpv6)                          { $argList += " -EnableIpv6" }
-        if ($EnableMux)                           { $argList += " -EnableMux" }
-        if ($PreRelease)                          { $argList += " -PreRelease" }
-        if ($AllowInsecureTls)                    { $argList += " -AllowInsecureTls" }
-        if ($InstallDir -ne $DefaultInstallDir)   { $argList += " -InstallDir `"$InstallDir`"" }
-        if ($ServiceName -ne $DefaultServiceName) { $argList += " -ServiceName `"$ServiceName`"" }
-        if ($ScriptUrl -ne $DefaultScriptUrl)     { $argList += " -ScriptUrl `"$ScriptUrl`"" }
-        Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
+        $fileArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+        foreach ($k in $fwd.Keys) {
+            $v = $fwd[$k]
+            if ($v -is [bool])      { $fileArgs += "-$k" }
+            elseif ($v -is [array]) { $fileArgs += "-$k " + (($v | ForEach-Object { "`"$_`"" }) -join ",") }
+            else                    { $fileArgs += "-$k `"$v`"" }
+        }
+        Start-Process powershell.exe -Verb RunAs -ArgumentList ($fileArgs -join " ")
     } else {
-        $esc = { param($s) $s.Replace("'", "''") }
+        $esc = { param($s) "$s".Replace("'", "''") }
         $escapedUrl = & $esc $ScriptUrl
         $parts = @()
-        if ($Action)                              { $parts += "-Action '$(& $esc $Action)'" }
-        if ($ConfigPath)                          { $parts += "-ConfigPath '$(& $esc $ConfigPath)'" }
-        if ($VlessUrl)                            { $parts += "-VlessUrl '$(& $esc $VlessUrl)'" }
-        if ($flatDomains.Count -gt 0)             { $parts += "-BypassDomains @(" + (($flatDomains | ForEach-Object { "'$(& $esc $_)'" }) -join ",") + ")" }
-        if ($flatApps.Count -gt 0)                { $parts += "-BypassApps @("    + (($flatApps    | ForEach-Object { "'$(& $esc $_)'" }) -join ",") + ")" }
-        if ($DirectDns -ne "cloudflare")               { $parts += "-DirectDns '$(& $esc $DirectDns)'" }
-        if ($EnableIpv6)                          { $parts += "-EnableIpv6" }
-        if ($EnableMux)                           { $parts += "-EnableMux" }
-        if ($PreRelease)                          { $parts += "-PreRelease" }
-        if ($AllowInsecureTls)                    { $parts += "-AllowInsecureTls" }
-        if ($InstallDir -ne $DefaultInstallDir)   { $parts += "-InstallDir '$(& $esc $InstallDir)'" }
-        if ($ServiceName -ne $DefaultServiceName) { $parts += "-ServiceName '$(& $esc $ServiceName)'" }
-        if ($ScriptUrl -ne $DefaultScriptUrl)     { $parts += "-ScriptUrl '$escapedUrl'" }
-
+        foreach ($k in $fwd.Keys) {
+            $v = $fwd[$k]
+            if ($v -is [bool])      { $parts += "-$k" }
+            elseif ($v -is [array]) { $parts += "-$k @(" + (($v | ForEach-Object { "'$(& $esc $_)'" }) -join ",") + ")" }
+            else                    { $parts += "-$k '$(& $esc $v)'" }
+        }
         $cmd = if ($parts.Count -gt 0) {
             "& ([scriptblock]::Create((irm '$escapedUrl').TrimStart([char]0xFEFF))) $($parts -join ' ')"
         } else {
@@ -246,15 +246,9 @@ function Invoke-SafeRestMethod {
         [hashtable]$Headers = @{ "User-Agent" = "sing-box-installer" },
         [int]$TimeoutSec = 15
     )
-    Reset-DeadDefaultWebProxy
-    $params = @{ Uri = $Uri; Headers = $Headers; TimeoutSec = $TimeoutSec }
-    try {
-        return Invoke-RestMethod @params
-    } catch {
-        [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
-        try { return Invoke-RestMethod @params }
-        catch { return ((Invoke-CurlFallback -Uri $Uri -Headers $Headers -TimeoutSec $TimeoutSec) | ConvertFrom-Json) }
-    }
+    $resp = Invoke-SafeWebRequest -Uri $Uri -Headers $Headers -TimeoutSec $TimeoutSec
+    $raw  = if ($resp -is [string]) { $resp } else { "$($resp.Content)" }
+    return ($raw | ConvertFrom-Json)
 }
 
 function Get-CpuArch {
@@ -1508,7 +1502,11 @@ if "%~1"=="" (
     "%~dp0..\sing-box.exe" %*
 )
 "@
-    Set-Content -Path (Join-Path $binDir "sing-box.cmd") -Value $shimContent -Encoding ASCII
+    $shimPath = Join-Path $binDir "sing-box.cmd"
+    $existingShim = if (Test-Path $shimPath) { (Get-Content -Path $shimPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+    if ($existingShim -ne $shimContent.Trim()) {
+        Set-Content -Path $shimPath -Value $shimContent -Encoding ASCII
+    }
 
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $pathEntries = @($machinePath -split ";" | Where-Object {
@@ -1937,20 +1935,22 @@ function Clear-OrphanedTunAdapters {
 
 function Stop-RunnerCleanly {
     $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
-    if ($task -and $task.State -eq "Running") { Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue }
+    $hadTaskRunning = ($task -and $task.State -eq "Running")
+    $hadProcs       = ((Get-SingBoxProcesses).Count -gt 0)
+    if ($hadTaskRunning) { Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue }
 
-    $deadline = (Get-Date).AddSeconds(4)
-    while ((Get-Date) -lt $deadline) {
-        if ((Get-SingBoxProcesses).Count -eq 0) { break }
-        Start-Sleep -Milliseconds 250
+    if ($hadTaskRunning -or $hadProcs) {
+        $deadline = (Get-Date).AddSeconds(4)
+        while ((Get-Date) -lt $deadline) {
+            if ((Get-SingBoxProcesses).Count -eq 0) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        Get-Process -Name "sing-box" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and ($_.CommandLine -like "*sing-box.exe*") } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 300
     }
-
-    Get-Process -Name "sing-box" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*sing-box.exe*") } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-
-    Start-Sleep -Milliseconds 300
     Clear-OrphanedTunAdapters
 }
 
