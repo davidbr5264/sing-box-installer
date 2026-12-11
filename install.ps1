@@ -61,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.4.0"
+$ScriptVersion      = "2.4.2"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -415,9 +415,10 @@ function Normalize-BypassDomainEntry([string]$RawEntry) {
 
 function Normalize-BypassAppEntry([string]$RawEntry) {
     if ([string]::IsNullOrWhiteSpace($RawEntry)) { return $null }
-    $s = $RawEntry.Trim().Trim('"').Trim("'").Replace('/', '\')
+    $s = [Environment]::ExpandEnvironmentVariables($RawEntry.Trim().Trim('"').Trim("'")).Replace('/', '\')
     if (-not $s) { return $null }
-    if ($s -notmatch '\.exe$') { $s = "$s.exe" }
+    if ($s -match '[\\]$') { return $s }
+    if ($s -notmatch '\.[a-zA-Z0-9]{1,5}$') { $s = "$s.exe" }
     return $s
 }
 
@@ -500,20 +501,28 @@ function Remove-BypassEntries([string[]]$DomainsToRemove = @(), [string[]]$AppsT
 }
 
 function Build-BypassRuleLists($BypassCfg) {
-    $exactDomains = @(); $suffixDomains = @(); $procNames = @(); $procPaths = @()
+    $exactDomains = @(); $suffixDomains = @(); $procNames = @(); $procPaths = @(); $procPathRegexes = @()
     foreach ($d in $BypassCfg.Domains) {
         if ($d -match '^full:(.+)$') { $exactDomains += $Matches[1] } else { $suffixDomains += $d }
     }
     foreach ($a in $BypassCfg.Apps) {
-        if ($a -match '[\\]') { $procPaths += $a } else { $procNames += $a }
+        if ($a -match '[\\]$') {
+            $rx = "(?i)^" + [regex]::Escape($a) + ".+\.exe$"
+            $procPathRegexes += $rx
+        } elseif ($a -match '[\\]') {
+            $procPaths += $a
+        } else {
+            $procNames += $a
+        }
     }
     return [pscustomobject]@{
-        ExactDomains  = @($exactDomains)
-        SuffixDomains = @($suffixDomains)
-        ProcNames     = @($procNames)
-        ProcPaths     = @($procPaths)
-        HasDomains    = ($exactDomains.Count -gt 0 -or $suffixDomains.Count -gt 0)
-        HasApps       = ($procNames.Count -gt 0 -or $procPaths.Count -gt 0)
+        ExactDomains    = @($exactDomains)
+        SuffixDomains   = @($suffixDomains)
+        ProcNames       = @($procNames)
+        ProcPaths       = @($procPaths)
+        ProcPathRegexes = @($procPathRegexes)
+        HasDomains      = ($exactDomains.Count -gt 0 -or $suffixDomains.Count -gt 0)
+        HasApps         = ($procNames.Count -gt 0 -or $procPaths.Count -gt 0 -or $procPathRegexes.Count -gt 0)
     }
 }
 
@@ -531,8 +540,9 @@ function New-BypassRuleEntries($Lists, [string]$ActionKey, [string]$ActionTarget
         $r = [ordered]@{}
         if ($IncludeRouteAction) { $r["action"] = "route" }
         $r[$ActionKey] = $ActionTarget
-        if ($Lists.ProcNames.Count -gt 0) { $r["process_name"] = @($Lists.ProcNames) }
-        if ($Lists.ProcPaths.Count -gt 0) { $r["process_path"] = @($Lists.ProcPaths) }
+        if ($Lists.ProcNames.Count -gt 0)       { $r["process_name"]       = @($Lists.ProcNames) }
+        if ($Lists.ProcPaths.Count -gt 0)       { $r["process_path"]       = @($Lists.ProcPaths) }
+        if ($Lists.ProcPathRegexes.Count -gt 0) { $r["process_path_regex"] = @($Lists.ProcPathRegexes) }
         $rules += [pscustomobject]$r
     }
     return $rules
@@ -546,22 +556,24 @@ function Remove-ManagedBypassItemsFromRule {
         [hashtable]$KnownExactSet,
         [hashtable]$KnownSuffixSet,
         [hashtable]$KnownProcNameSet,
-        [hashtable]$KnownProcPathSet
+        [hashtable]$KnownProcPathSet,
+        [hashtable]$KnownProcRegexSet
     )
     if ($null -eq $Rule) { return $null }
     $props = @($Rule.PSObject.Properties.Name)
     if ($props -contains "_managed_by") { return $null }
     if (($props -notcontains $ActionKey) -or ("$($Rule.$ActionKey)" -ne $ActionTarget)) { return $Rule }
 
-    $allowedKeys = @($ActionKey, "action", "domain", "domain_suffix", "process_name", "process_path")
+    $allowedKeys = @($ActionKey, "action", "domain", "domain_suffix", "process_name", "process_path", "process_path_regex")
     foreach ($p in $props) { if ($allowedKeys -notcontains $p) { return $Rule } }
     if (($props -contains "action") -and ("$($Rule.action)" -ne "route")) { return $Rule }
 
     $matcherSets = @{
-        domain        = $KnownExactSet
-        domain_suffix = $KnownSuffixSet
-        process_name  = $KnownProcNameSet
-        process_path  = $KnownProcPathSet
+        domain             = $KnownExactSet
+        domain_suffix      = $KnownSuffixSet
+        process_name       = $KnownProcNameSet
+        process_path       = $KnownProcPathSet
+        process_path_regex = $KnownProcRegexSet
     }
     $hasMatcher = $false
     foreach ($mk in $matcherSets.Keys) { if ($props -contains $mk) { $hasMatcher = $true } }
@@ -572,7 +584,7 @@ function Remove-ManagedBypassItemsFromRule {
     $cloned[$ActionKey] = $ActionTarget
     $remaining = 0
 
-    foreach ($mk in @("domain", "domain_suffix", "process_name", "process_path")) {
+    foreach ($mk in @("domain", "domain_suffix", "process_name", "process_path", "process_path_regex")) {
         if ($props -contains $mk) {
             $set = $matcherSets[$mk]
             $kept = @($Rule.$mk | Where-Object { -not $set.ContainsKey("$_".ToLowerInvariant()) })
@@ -592,14 +604,15 @@ function Merge-BypassRulesIntoConfigObject {
     $bypass = Get-BypassConfig
     $lists  = Build-BypassRuleLists $bypass
 
-    $knownExactSet = @{}; $knownSuffixSet = @{}; $knownProcNameSet = @{}; $knownProcPathSet = @{}
+    $knownExactSet = @{}; $knownSuffixSet = @{}; $knownProcNameSet = @{}; $knownProcPathSet = @{}; $knownProcRegexSet = @{}
     foreach ($cfgToIndex in @($PreviousBypass, $bypass)) {
         if ($null -eq $cfgToIndex) { continue }
         $idx = Build-BypassRuleLists $cfgToIndex
-        foreach ($x in $idx.ExactDomains)  { $knownExactSet[$x.ToLowerInvariant()]    = $true }
-        foreach ($x in $idx.SuffixDomains) { $knownSuffixSet[$x.ToLowerInvariant()]   = $true }
-        foreach ($x in $idx.ProcNames)     { $knownProcNameSet[$x.ToLowerInvariant()] = $true }
-        foreach ($x in $idx.ProcPaths)     { $knownProcPathSet[$x.ToLowerInvariant()] = $true }
+        foreach ($x in $idx.ExactDomains)    { $knownExactSet[$x.ToLowerInvariant()]     = $true }
+        foreach ($x in $idx.SuffixDomains)   { $knownSuffixSet[$x.ToLowerInvariant()]    = $true }
+        foreach ($x in $idx.ProcNames)       { $knownProcNameSet[$x.ToLowerInvariant()]  = $true }
+        foreach ($x in $idx.ProcPaths)       { $knownProcPathSet[$x.ToLowerInvariant()]  = $true }
+        foreach ($x in $idx.ProcPathRegexes) { $knownProcRegexSet[$x.ToLowerInvariant()] = $true }
     }
 
     $directOutTag = "direct"
@@ -614,6 +627,9 @@ function Merge-BypassRulesIntoConfigObject {
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "reverse_mapping" -Value $true -Force
         if (-not $CfgObj.dns.disable_cache -and -not $CfgObj.dns.disable_expire) {
             $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "optimistic" -Value $true -Force
+        }
+        if ($dnsProps -notcontains "cache_capacity") {
+            $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "cache_capacity" -Value 4096 -Force
         }
         if (-not $EnableIpv6) {
             $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "strategy" -Value "ipv4_only" -Force
@@ -654,7 +670,7 @@ function Merge-BypassRulesIntoConfigObject {
         if ($CfgObj.dns.rules) {
             foreach ($r in $CfgObj.dns.rules) {
                 $cleaned = Remove-ManagedBypassItemsFromRule -Rule $r -ActionKey "server" -ActionTarget $directDnsTag `
-                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet
+                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet -KnownProcRegexSet $knownProcRegexSet
                 if ($null -ne $cleaned) {
                     $cProps = @($cleaned.PSObject.Properties.Name)
                     if (($cProps -contains "action") -and ("$($cleaned.action)" -eq "reject") -and ($cProps -contains "query_type") -and ($cleaned.query_type -contains "HTTPS")) {
@@ -680,6 +696,7 @@ function Merge-BypassRulesIntoConfigObject {
                 $inbProps = @($inb.PSObject.Properties.Name)
                 if ($inbProps -contains "endpoint_independent_nat") { $inb.PSObject.Properties.Remove("endpoint_independent_nat") }
                 if ($is115Plus -and ($inbProps -contains "stack")) { $inb.PSObject.Properties.Remove("stack") }
+                if ($inbProps -notcontains "udp_fragment") { $inb | Add-Member -MemberType NoteProperty -Name "udp_fragment" -Value $true -Force }
                 if (-not $EnableIpv6 -and $inb.address) {
                     $ipv4Addrs = @($inb.address | Where-Object { "$_" -notmatch ':' })
                     if ($ipv4Addrs.Count -gt 0) { $inb.address = $ipv4Addrs }
@@ -695,7 +712,7 @@ function Merge-BypassRulesIntoConfigObject {
         if ($CfgObj.route.rules) {
             foreach ($r in $CfgObj.route.rules) {
                 $cleaned = Remove-ManagedBypassItemsFromRule -Rule $r -ActionKey "outbound" -ActionTarget $directOutTag `
-                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet
+                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet -KnownProcRegexSet $knownProcRegexSet
                 if ($null -ne $cleaned) { $existingRouteRules += $cleaned }
             }
         }
@@ -723,6 +740,7 @@ function Merge-BypassRulesIntoConfigObject {
                 $r = $existingRouteRules[$idx]
                 $rProps = @($r.PSObject.Properties.Name)
                 $rAction = if ($rProps -contains "action") { "$($r.action)" } else { "" }
+                if ($rAction -eq "reject" -or ($rProps -contains "ip_version")) { break }
                 if ($rAction -in @("sniff", "hijack-dns") -or (($rProps -contains "ip_is_private") -and ($r.ip_is_private -eq $true))) {
                     $insertAfterIdx = $idx
                 }
@@ -907,11 +925,21 @@ function Manage-BypassInteractive {
                 if (-not [string]::IsNullOrWhiteSpace($raw)) { Sync-BypassChange (Add-BypassEntries -DomainsToAdd @($raw)) }
             }
             "2" {
-                $raw = Read-Host "Enter application executable name(s) or full path(s) separated by commas"
-                if (-not [string]::IsNullOrWhiteSpace($raw)) { Sync-BypassChange (Add-BypassEntries -AppsToAdd @($raw)) }
+                Write-Host "Tip: Enter .exe name (steam.exe), full .exe path, or folder ending in \ (C:\Program Files (x86)\Steam\)." -ForegroundColor DarkGray
+                $raw = Read-Host "Enter application executable name(s), file path(s), or folder path(s) separated by commas"
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    Sync-BypassChange (Add-BypassEntries -AppsToAdd @($raw))
+                    Write-Info "Note: Windows resolves OS DNS via svchost.exe. If a bypassed app still hits geo-blocks, also add its domain(s) under [1]."
+                }
             }
             "3" {
-                $procs = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -and $_.ProcessName -ne "sing-box" } | Sort-Object ProcessName -Unique)
+                $sysExes = @("explorer", "svchost", "dwm", "csrss", "winlogon", "services", "lsass", "smss", "conhost", "cmd", "powershell", "pwsh", "WindowsTerminal", "sing-box", "System", "Idle")
+                $procs = @(Get-Process | Where-Object {
+                    $_.ProcessName -and ($sysExes -notcontains $_.ProcessName) -and (
+                        $_.MainWindowHandle -ne 0 -or
+                        ($_.ProcessName -match '(?i)(webhelper|webview|launcher|helper|steam|discord|epic|riot|battle|spotify|qbittorrent|telegram|zoom|teams)')
+                    )
+                } | Sort-Object ProcessName -Unique)
                 if ($procs.Count -eq 0) {
                     Write-Warn "No windowed desktop applications detected."
                 } else {
@@ -1186,11 +1214,13 @@ function New-DoHServer([string]$Tag, [string]$ServerIp, [string]$Sni, [string]$D
 
 function New-DoTServer([string]$Tag, [string]$ServerIp, [string]$Sni, [string]$Detour = "", [int]$Port = 853) {
     $srv = [ordered]@{
-        type            = "tls"
-        tag             = $Tag
-        server          = $ServerIp
-        server_port     = $Port
-        connect_timeout = "5s"
+        type                    = "tls"
+        tag                     = $Tag
+        server                  = $ServerIp
+        server_port             = $Port
+        connect_timeout         = "5s"
+        tcp_keep_alive          = "15s"
+        tcp_keep_alive_interval = "15s"
     }
     if ($Detour) { $srv["detour"] = $Detour }
     $srv["tls"] = [ordered]@{
@@ -1205,7 +1235,7 @@ function New-DoTServer([string]$Tag, [string]$ServerIp, [string]$Sni, [string]$D
 function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     if (-not $VlessLinks -or $VlessLinks.Count -eq 0) { throw "No valid vless:// links found to generate config.json." }
 
-    $nodeOutbounds = @(); $nodeTags = @(); $proxyDomains = @(); $usedTags = @{}
+    $nodeOutbounds = @(); $nodeTags = @(); $proxyDomains = @(); $proxyIpCidrs = @(); $usedTags = @{}
     for ($i = 0; $i -lt $VlessLinks.Count; $i++) {
         $baseTag = if ($VlessLinks.Count -eq 1) { "proxy" } else { "vless-$($i + 1)" }
         $parsed  = Convert-VlessUriToOutbound -UriString $VlessLinks[$i] -Tag $baseTag
@@ -1228,7 +1258,10 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         $nodeTags      += $finalTag
 
         $ipTest = $null
-        if (-not [System.Net.IPAddress]::TryParse($parsed.Server, [ref]$ipTest) -and ($proxyDomains -notcontains $parsed.Server)) {
+        if ([System.Net.IPAddress]::TryParse($parsed.Server, [ref]$ipTest)) {
+            $cidr = if ($ipTest.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { "$($parsed.Server)/128" } else { "$($parsed.Server)/32" }
+            if ($proxyIpCidrs -notcontains $cidr) { $proxyIpCidrs += $cidr }
+        } elseif ($proxyDomains -notcontains $parsed.Server) {
             $proxyDomains += $parsed.Server
         }
     }
@@ -1236,26 +1269,56 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     $outbounds = @()
     if ($nodeOutbounds.Count -gt 1) {
         $outbounds += [ordered]@{ type = "selector"; tag = "proxy"; outbounds = (@("auto") + $nodeTags); default = "auto" }
-        $outbounds += [ordered]@{ type = "urltest";  tag = "auto";  outbounds = $nodeTags; url = "https://www.gstatic.com/generate_204"; interval = "3m"; tolerance = 50 }
+        $outbounds += [ordered]@{
+            type         = "urltest"
+            tag          = "auto"
+            outbounds    = $nodeTags
+            url          = "https://cp.cloudflare.com/generate_204"
+            interval     = "2m"
+            tolerance    = 50
+            idle_timeout = "15m"
+        }
     }
     $outbounds += $nodeOutbounds
-    $outbounds += [ordered]@{ type = "direct"; tag = "direct" }
+    $outbounds += [ordered]@{
+        type                    = "direct"
+        tag                     = "direct"
+        connect_timeout         = "5s"
+        tcp_keep_alive          = "15s"
+        tcp_keep_alive_interval = "15s"
+    }
 
     $lists = Build-BypassRuleLists (Get-BypassConfig)
 
-    $dnsRules = @([ordered]@{ query_type = @("HTTPS"); action = "reject" })
+    $ncsiDomains = @("dns.msftncsi.com", "www.msftconnecttest.com")
+    $dnsRules = @(
+        [ordered]@{ query_type = @("HTTPS"); action = "reject" },
+        [ordered]@{ action = "route"; domain = $ncsiDomains; server = "direct_dns" }
+    )
     if ($proxyDomains.Count -gt 0) {
         $dnsRules += [ordered]@{ action = "route"; domain = @($proxyDomains); server = "direct_dns" }
     }
     $dnsRules += @(New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget "direct_dns" -IncludeRouteAction)
 
     $routeRules = @(
-        [ordered]@{ action = "sniff"; timeout = "500ms" },
+        [ordered]@{ action = "sniff"; timeout = "300ms" },
+        [ordered]@{
+            type   = "logical"
+            mode   = "or"
+            rules  = @([ordered]@{ port = @(53) }, [ordered]@{ protocol = @("dns") })
+            action = "hijack-dns"
+        },
+        [ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" },
+        [ordered]@{ outbound = "direct"; process_name = @("sing-box.exe") }
+    )
+    if ($proxyIpCidrs.Count -gt 0) {
+        $routeRules += [ordered]@{ outbound = "direct"; ip_cidr = @($proxyIpCidrs) }
+    }
+    $routeRules += [ordered]@{ outbound = "direct"; ip_is_private = $true }
+    $routeRules += @(New-BypassRuleEntries -Lists $lists -ActionKey "outbound" -ActionTarget "direct")
+    $routeRules += @(
         [ordered]@{ network = @("udp"); port = @(135, 137, 138, 139, 443, 5353); action = "reject" },
         [ordered]@{ ip_cidr = @("224.0.0.0/3", "ff00::/8"); action = "reject" },
-        [ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" },
-        [ordered]@{ port = @(53); action = "hijack-dns"; process_name = @("sing-box.exe") },
-        [ordered]@{ outbound = "direct"; process_name = @("sing-box.exe") },
         [ordered]@{ port = @(853); action = "reject" },
         [ordered]@{
             ip_cidr = @(
@@ -1268,19 +1331,11 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
             )
             port   = @(53, 853)
             action = "reject"
-        },
-        [ordered]@{
-            type   = "logical"
-            mode   = "or"
-            rules  = @([ordered]@{ port = @(53) }, [ordered]@{ protocol = @("dns") })
-            action = "hijack-dns"
-        },
-        [ordered]@{ outbound = "direct"; ip_is_private = $true }
+        }
     )
     if (-not $EnableIpv6) {
         $routeRules += [ordered]@{ ip_version = 6; action = "reject" }
     }
-    $routeRules += @(New-BypassRuleEntries -Lists $lists -ActionKey "outbound" -ActionTarget "direct")
 
     $directDnsServers = switch ($DirectDns) {
         "quad9" {
@@ -1325,9 +1380,10 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         mtu            = 9000
         auto_route     = $true
         strict_route   = $true
+        udp_fragment   = $true
     }
     if (-not (Test-SingBoxVersionAtLeast -Major 1 -Minor 15)) {
-        $tunInbound["stack"] = "gvisor"
+        $tunInbound["stack"] = "mixed"
     }
 
     $configObj = [ordered]@{
@@ -1338,6 +1394,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
             final           = "remote_dns"
             strategy        = $dnsStrategy
             client_subnet   = "0.0.0.0/0"
+            cache_capacity  = 4096
             optimistic      = $true
             reverse_mapping = $true
         }
@@ -1777,6 +1834,7 @@ function Register-SingBoxTask {
     $principal   = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
     $settings    = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+    $settings.Priority = 4
 
     Register-ScheduledTask -TaskName $ServiceName -Action $taskAction -Trigger $taskTrigger -Principal $principal -Settings $settings | Out-Null
 
@@ -1944,7 +2002,10 @@ function Start-And-VerifyRunner {
         }
         throw "Runner startup check failed."
     }
-    Write-Ok "Background task '$ServiceName' is verified Running. Open a new terminal and type 'sing-box' anytime to manage."
+    try {
+        foreach ($p in (Get-SingBoxProcesses)) { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal }
+    } catch {}
+    Write-Ok "Background task '$ServiceName' is verified Running (Priority: AboveNormal). Open a new terminal and type 'sing-box' anytime to manage."
 }
 
 function Test-ProxyConnectivity {
@@ -1988,6 +2049,19 @@ function Test-ProxyConnectivity {
         } catch {
             Write-Warn "$($t.Label) -> Check failed: $(Remove-SensitiveTokensFromText "$_")"
         }
+    }
+
+    try {
+        $dnsSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $resolvedIps = @([System.Net.Dns]::GetHostAddresses("www.cloudflare.com") | ForEach-Object { $_.IPAddressToString })
+        $dnsSw.Stop()
+        $cachePath = Join-Path $InstallDir "cache.db"
+        $cacheNote = if (Test-Path $cachePath) { "cache.db: $([math]::Round((Get-Item $cachePath).Length / 1KB, 1)) KB" } else { "cache.db: pending" }
+        $prioList = @(Get-SingBoxProcesses | ForEach-Object { $_.PriorityClass } | Select-Object -Unique)
+        $prioNote = if ($prioList.Count -gt 0) { " | Priority: $($prioList -join ',')" } else { "" }
+        Write-Ok "TUN DNS Lookup  -> www.cloudflare.com ($($resolvedIps[0])) in $([math]::Round($dnsSw.Elapsed.TotalMilliseconds))ms ($cacheNote$prioNote)"
+    } catch {
+        Write-Warn "TUN DNS Lookup  -> Failed: $(Remove-SensitiveTokensFromText "$_")"
     }
 }
 
