@@ -61,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.4.2"
+$ScriptVersion      = "2.4.3"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -696,7 +696,7 @@ function Merge-BypassRulesIntoConfigObject {
                 $inbProps = @($inb.PSObject.Properties.Name)
                 if ($inbProps -contains "endpoint_independent_nat") { $inb.PSObject.Properties.Remove("endpoint_independent_nat") }
                 if ($is115Plus -and ($inbProps -contains "stack")) { $inb.PSObject.Properties.Remove("stack") }
-                if ($inbProps -notcontains "udp_fragment") { $inb | Add-Member -MemberType NoteProperty -Name "udp_fragment" -Value $true -Force }
+                if ($inbProps -contains "udp_fragment") { $inb.PSObject.Properties.Remove("udp_fragment") }
                 if (-not $EnableIpv6 -and $inb.address) {
                     $ipv4Addrs = @($inb.address | Where-Object { "$_" -notmatch ':' })
                     if ($ipv4Addrs.Count -gt 0) { $inb.address = $ipv4Addrs }
@@ -1064,6 +1064,7 @@ function Convert-VlessUriToOutbound {
         connect_timeout         = "5s"
         tcp_keep_alive          = "15s"
         tcp_keep_alive_interval = "15s"
+        udp_fragment            = $true
     }
     $serverIpObj = $null
     if (-not [System.Net.IPAddress]::TryParse($server, [ref]$serverIpObj)) {
@@ -1286,6 +1287,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         connect_timeout         = "5s"
         tcp_keep_alive          = "15s"
         tcp_keep_alive_interval = "15s"
+        udp_fragment            = $true
     }
 
     $lists = Build-BypassRuleLists (Get-BypassConfig)
@@ -1380,7 +1382,6 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         mtu            = 9000
         auto_route     = $true
         strict_route   = $true
-        udp_fragment   = $true
     }
     if (-not (Test-SingBoxVersionAtLeast -Major 1 -Minor 15)) {
         $tunInbound["stack"] = "mixed"
