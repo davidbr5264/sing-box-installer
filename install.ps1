@@ -36,9 +36,6 @@ param(
     [string[]]$BypassApps = @(),
 
     [Parameter(Mandatory = $false)]
-    [switch]$PreRelease,
-
-    [Parameter(Mandatory = $false)]
     [ValidateSet("cloudflare", "quad9", "google", "local")]
     [string]$DirectDns = "local",
 
@@ -64,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.4.9"
+$ScriptVersion       = "2.5.1"
 $ConfigSchemaVersion = 2
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -115,8 +112,7 @@ if (-not $isAdmin) {
     if ($DirectDns -ne "local")               { $fwd["DirectDns"]        = $DirectDns }
     if ($EnableIpv6)                          { $fwd["EnableIpv6"]       = $true }
     if ($EnableMux)                           { $fwd["EnableMux"]        = $true }
-    if ($PreRelease)                          { $fwd["PreRelease"]       = $true }
-    if ($AllowInsecureTls)                    { $fwd["AllowInsecureTls"] = $true }
+if ($AllowInsecureTls)                    { $fwd["AllowInsecureTls"] = $true }
     if ($InstallDir -ne $DefaultInstallDir)   { $fwd["InstallDir"]       = $InstallDir }
     if ($ServiceName -ne $DefaultServiceName) { $fwd["ServiceName"]      = $ServiceName }
     if ($ScriptUrl -ne $DefaultScriptUrl)     { $fwd["ScriptUrl"]        = $ScriptUrl }
@@ -165,7 +161,6 @@ $BypassStoreFile  = Join-Path $InstallDir "bypass.json"
 $LocalScript      = Join-Path $InstallDir "install.ps1"
 $BackupScript     = Join-Path $InstallDir "install.ps1.bak"
 $ScriptMetaFile   = Join-Path $InstallDir "script-meta.json"
-$ChannelFile      = Join-Path $InstallDir "channel.txt"
 
 function Write-Info([string]$msg) { Write-Host "[INFO]  $msg" -ForegroundColor Cyan }
 function Write-Ok([string]$msg)   { Write-Host "[OK]    $msg" -ForegroundColor Green }
@@ -310,22 +305,7 @@ function Test-SingBoxVersionAtLeast([int]$Major, [int]$Minor) {
     return $false
 }
 
-function Get-ReleaseChannel {
-    if ($PreRelease) { return "prerelease" }
-    if (Test-Path $ChannelFile) {
-        $saved = (Get-Content $ChannelFile -Raw -ErrorAction SilentlyContinue).Trim().ToLower()
-        if ($saved -in @("stable", "prerelease")) { return $saved }
-    }
-    $ver = Get-InstalledSingBoxVersion
-    if ($ver -and ($ver -match "-(alpha|beta|rc)")) { return "prerelease" }
-    return "stable"
-}
-
-function Set-ReleaseChannel([string]$Channel) {
-    if ($Channel -notin @("stable", "prerelease")) { throw "Invalid channel '$Channel'. Must be 'stable' or 'prerelease'." }
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Set-Content -Path $ChannelFile -Value $Channel -Encoding ASCII -NoNewline
-}
+function Get-ReleaseChannel { return "stable" }
 
 function Test-ValidHttpsUri([string]$Candidate) {
     if ([string]::IsNullOrWhiteSpace($Candidate)) { return $false }
@@ -545,24 +525,27 @@ function Build-BypassRuleLists($BypassCfg) {
 
 function New-BypassRuleEntries($Lists, [string]$ActionKey, [string]$ActionTarget, [switch]$IncludeRouteAction) {
     $rules = @()
-    $addSingleMatcherRule = {
-        param([string]$FieldKey, [string[]]$Values)
-        if ($Values -and $Values.Count -gt 0) {
+    $matcherMap = [ordered]@{
+        "domain"             = @($Lists.ExactDomains)
+        "domain_suffix"      = @($Lists.SuffixDomains)
+        "domain_keyword"     = @($Lists.KeywordDomains)
+        "domain_regex"       = @($Lists.RegexDomains)
+        "process_name"       = @($Lists.ProcNames)
+        "process_path"       = @($Lists.ProcPaths)
+        "process_path_regex" = @($Lists.ProcPathRegexes)
+    }
+
+    foreach ($fieldKey in $matcherMap.Keys) {
+        $vals = @($matcherMap[$fieldKey] | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($vals.Count -gt 0) {
             $r = [ordered]@{}
             if ($IncludeRouteAction) { $r["action"] = "route" }
             $r[$ActionKey] = $ActionTarget
-            $r[$FieldKey] = @($Values)
+            $r[$fieldKey]  = [string[]]$vals
             $rules += [pscustomobject]$r
         }
     }
-    & $addSingleMatcherRule "domain"             $Lists.ExactDomains
-    & $addSingleMatcherRule "domain_suffix"      $Lists.SuffixDomains
-    & $addSingleMatcherRule "domain_keyword"     $Lists.KeywordDomains
-    & $addSingleMatcherRule "domain_regex"       $Lists.RegexDomains
-    & $addSingleMatcherRule "process_name"       $Lists.ProcNames
-    & $addSingleMatcherRule "process_path"       $Lists.ProcPaths
-    & $addSingleMatcherRule "process_path_regex" $Lists.ProcPathRegexes
-    return $rules
+    return ,$rules
 }
 
 function Remove-ManagedBypassItemsFromRule {
@@ -1821,8 +1804,7 @@ function Restart-ManagerScript {
     if ($DirectDns -ne "local")                      { $reloadArgs += @("-DirectDns", "`"$DirectDns`"") }
     if ($EnableIpv6)                            { $reloadArgs += "-EnableIpv6" }
     if ($EnableMux)                             { $reloadArgs += "-EnableMux" }
-    if ($PreRelease)                            { $reloadArgs += "-PreRelease" }
-    if ($AllowInsecureTls)                      { $reloadArgs += "-AllowInsecureTls" }
+if ($AllowInsecureTls)                      { $reloadArgs += "-AllowInsecureTls" }
     if ($InstallDir -ne $DefaultInstallDir)     { $reloadArgs += @("-InstallDir", "`"$InstallDir`"") }
     if ($ServiceName -ne $DefaultServiceName)   { $reloadArgs += @("-ServiceName", "`"$ServiceName`"") }
     if ($ScriptUrl -ne $DefaultScriptUrl)       { $reloadArgs += @("-ScriptUrl", "`"$ScriptUrl`"") }
@@ -1831,14 +1813,13 @@ function Restart-ManagerScript {
     & powershell.exe @reloadArgs
 }
 
-function Get-SingBoxRelease([string]$Channel, [string]$Arch) {
-    if ($Channel -eq "prerelease") {
-        $releases = Invoke-SafeRestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20"
-        $target = $releases | Where-Object { (-not $_.draft) -and ($_.assets | Where-Object { $_.name -match "windows-$Arch\.zip$" }) } | Select-Object -First 1
-        if (-not $target) { throw "No non-draft releases with windows-$Arch assets found in SagerNet/sing-box." }
-        return $target
+function Get-SingBoxRelease([string]$Channel = "stable", [string]$Arch = (Get-CpuArch)) {
+    $apiUrl = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+    $rel = Invoke-SafeRestMethod -Uri $apiUrl
+    if (-not $rel -or -not $rel.tag_name) {
+        throw "Failed to fetch latest stable sing-box release from GitHub."
     }
-    return Invoke-SafeRestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+    return $rel
 }
 
 function Verify-ReleaseSha256([object]$Release, [string]$AssetName, [string]$LocalZipPath) {
@@ -1893,8 +1874,7 @@ function Install-SingBoxBinary([switch]$SkipIfLatest, [string]$Channel = (Get-Re
     }
 
     Copy-Item -Path $extractedExe.FullName -Destination $ExePath -Force
-    Set-ReleaseChannel $Channel
-    Write-Ok "Installed sing-box $($release.tag_name) ($tagType) to $ExePath"
+Write-Ok "Installed sing-box $($release.tag_name) ($tagType) to $ExePath"
     return $true
 }
 
@@ -2290,7 +2270,7 @@ function Invoke-VlessImportInteractive {
     $joinedInput = $lines -join "`n"
     if (-not (Test-Path $ExePath)) {
         Write-Info "sing-box core is not installed yet; installing core and registering task..."
-        $null = Invoke-Action -SelectedAction "install" -SelectedConfig $joinedInput -SelectedChannel (Resolve-ChannelInteractive)
+        $null = Invoke-Action -SelectedAction "install" -SelectedConfig $joinedInput -SelectedChannel "stable"
     } else {
         Stage-And-InstallConfig $joinedInput
         if (Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue) { Stop-RunnerCleanly }
@@ -2395,18 +2375,6 @@ function Show-LogView([string]$Mode = "") {
     }
 }
 
-function Resolve-ChannelInteractive {
-    if ($PreRelease) { return "prerelease" }
-    $defaultNum = if ((Get-ReleaseChannel) -eq "prerelease") { "2" } else { "1" }
-    Write-Host "`nSelect sing-box release channel:" -ForegroundColor Cyan
-    Write-Host "  [1] Stable Release (Recommended)"
-    Write-Host "  [2] Pre-Release / Alpha / Beta (Latest bleeding-edge)"
-    $sel = Read-Host "Choose channel [Press Enter for: $defaultNum]"
-    if ([string]::IsNullOrWhiteSpace($sel)) { $sel = $defaultNum }
-    if ($sel -eq "2") { return "prerelease" }
-    return "stable"
-}
-
 function Resolve-ConfigInteractive([string]$ProvidedPath) {
     if ($ProvidedPath) { return $ProvidedPath }
     $savedUrl = Get-SavedConfigSourceUrl
@@ -2421,18 +2389,6 @@ function Resolve-ConfigInteractive([string]$ProvidedPath) {
         return $inputPath.Trim('"')
     }
     return (Read-Host "Enter config.json path, HTTPS URL, or vless:// link (blank for binaries only)").Trim('"')
-}
-
-function Switch-ChannelAndUpdate {
-    if (-not (Test-Path $ExePath)) { throw "sing-box is not installed in $InstallDir. Run Install first." }
-    $current = Get-ReleaseChannel
-    $next = if ($current -eq "prerelease") { "stable" } else { "prerelease" }
-    Write-Info "Switching release channel from '$current' to '$next'..."
-    Set-ReleaseChannel $next
-    if ((Install-SingBoxBinary -SkipIfLatest -Channel $next) -and (Test-Path $TargetConfig)) {
-        Test-SingBoxConfigFile $TargetConfig
-        Start-And-VerifyRunner
-    }
 }
 
 function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string]$SelectedChannel = (Get-ReleaseChannel)) {
@@ -2517,7 +2473,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 
         "update-core" {
             if (-not (Test-Path $ExePath)) { throw "sing-box is not installed in $InstallDir." }
-            $channel = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
+            $channel = "stable"
             if ((Install-SingBoxBinary -SkipIfLatest -Channel $channel) -and (Test-Path $TargetConfig)) {
                 Test-SingBoxConfigFile $TargetConfig
                 Start-And-VerifyRunner
@@ -2529,7 +2485,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             $scriptRefreshed = $false
             try { $scriptRefreshed = Update-ManagerScript } catch { Write-Warn "Manager script update check failed: $_" }
             if (Test-Path $ExePath) {
-                $channel = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
+                $channel = "stable"
                 if ((Install-SingBoxBinary -SkipIfLatest -Channel $channel) -and (Test-Path $TargetConfig)) {
                     Test-SingBoxConfigFile $TargetConfig
                     Start-And-VerifyRunner
@@ -2625,7 +2581,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 
 try {
     if ($Action) {
-        $chan = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
+        $chan = "stable"
         $null = Invoke-Action -SelectedAction $Action -SelectedConfig $(if ($VlessUrl) { $VlessUrl } else { $ConfigPath }) -SelectedChannel $chan
         if (($Action -in @("update", "update-script")) -and $script:PendingConfigSchemaUpgrade -and (Test-Path $TargetConfig)) {
             Invoke-ConfigSyntaxUpgrade -SkipPrompt
@@ -2651,7 +2607,6 @@ try {
                 Write-Host "  [1] Install / Reconfigure Background Task"
                 Write-Host "  [2] Import vless:// Link(s) or Subscription URL"
                 Write-Host "  [3] Update Manager Script & sing-box Core ($chan)"
-                Write-Host "  [4] Switch Release Channel [Stable <-> Pre-Release]"
                 Write-Host "  [5] Validate Config & Restart Task"
                 Write-Host "  [6] Start / Stop Task"
                 Write-Host "  [7] Edit config.json (with Auto-Validation)"
@@ -2672,7 +2627,7 @@ try {
 
                 switch (Read-Host "Select an option") {
                     "1" {
-                        $selectedChan = Resolve-ChannelInteractive
+                        $selectedChan = "stable"
                         $cfg = Resolve-ConfigInteractive -ProvidedPath $(if ($VlessUrl) { $VlessUrl } else { $ConfigPath })
                         $null = Invoke-Action -SelectedAction "install" -SelectedConfig $cfg -SelectedChannel $selectedChan
                     }
@@ -2689,8 +2644,7 @@ try {
                         }
                         if ($reloaded) { Restart-ManagerScript -TriggerConfigUpgradePrompt:$script:PendingConfigSchemaUpgrade; return }
                     }
-                    "4" { Switch-ChannelAndUpdate }
-                    "5" { $null = Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
+"5" { $null = Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
                     "6" {
                         $state = Get-RunnerState
                         if ($state -eq "Not Installed") { Write-Warn "Task is not installed." }
