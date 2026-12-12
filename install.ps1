@@ -61,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.5.1"
+$ScriptVersion       = "2.5.2"
 $ConfigSchemaVersion = 2
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -808,28 +808,34 @@ function Apply-BypassRulesToConfigFile {
         New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
         $staged = Join-Path $TempDir "config.bypass.staged.json"
         [System.IO.File]::WriteAllText($staged, $newJson, (New-Object System.Text.UTF8Encoding($false)))
-        if (Test-Path $ExePath) { Test-SingBoxConfigFile $staged }
 
-        $wasRunning = ((Get-RunnerState) -eq "Running")
-        if ($wasRunning) {
-            Stop-RunnerCleanly
+        $oldHash = (Get-FileHash -Path $ConfigFilePath -Algorithm SHA256).Hash
+        $newHash = (Get-FileHash -Path $staged -Algorithm SHA256).Hash
+        if ($oldHash -eq $newHash) {
+            Remove-Item -Path $staged -Force -ErrorAction SilentlyContinue
+            Write-Info "Bypass rules in $ConfigFilePath are already up to date; no restart needed."
+            return
         }
+
+        if (Test-Path $ExePath) { Test-SingBoxConfigFile $staged }
 
         Copy-Item -Path $ConfigFilePath -Destination $BackupConfig -Force
         Protect-SensitiveFile $BackupConfig
         Move-Item -Path $staged -Destination $ConfigFilePath -Force
         Protect-SensitiveFile $ConfigFilePath
 
-        $cacheDbPath = Join-Path $InstallDir "cache.db"
-        if (Test-Path $cacheDbPath) {
-            Remove-Item -Path $cacheDbPath -Force -ErrorAction SilentlyContinue
-        }
-        Clear-WindowsDnsCacheQuietly
-        Write-Ok "Applied proxy bypass rules to $ConfigFilePath, cleared cache.db, and flushed Windows DNS cache."
-
+        $wasRunning = ((Get-RunnerState) -eq "Running")
         if ($wasRunning) {
+            Stop-RunnerCleanly
+            $cacheDbPath = Join-Path $InstallDir "cache.db"
+            if (Test-Path $cacheDbPath) { Remove-Item -Path $cacheDbPath -Force -ErrorAction SilentlyContinue }
+            Clear-WindowsDnsCacheQuietly
             Start-And-VerifyRunner
+        } else {
+            Clear-WindowsDnsCacheQuietly
         }
+
+        Write-Ok "Applied proxy bypass rules to $ConfigFilePath, cleared cache.db, and flushed Windows DNS cache."
     } else {
         [System.IO.File]::WriteAllText($ConfigFilePath, $newJson, (New-Object System.Text.UTF8Encoding($false)))
     }
@@ -1837,45 +1843,96 @@ function Verify-ReleaseSha256([object]$Release, [string]$AssetName, [string]$Loc
     Write-Ok "Verified SHA256 checksum for $AssetName."
 }
 
-function Install-SingBoxBinary([switch]$SkipIfLatest, [string]$Channel = (Get-ReleaseChannel)) {
-    $arch = Get-CpuArch
-    $label = if ($Channel -eq "prerelease") { "pre-release/latest" } else { "stable" }
-    Write-Info "Checking latest sing-box $label release metadata ($arch)..."
+function Install-SingBoxBinary {
+    param(
+        [switch]$SkipIfLatest,
+        [string]$Channel = "stable",
+        [object]$PrefetchedRelease = $null
+    )
 
-    $release = Get-SingBoxRelease -Channel $Channel -Arch $arch
-    $latestVer = $release.tag_name.TrimStart("v")
+    $arch = Get-CpuArch
+    Write-Info "Checking latest sing-box stable release metadata ($arch)..."
+
+    $release = if ($PrefetchedRelease -and $PrefetchedRelease.tag_name) {
+        $PrefetchedRelease
+    } else {
+        Get-SingBoxRelease -Channel $Channel -Arch $arch
+    }
+    $latestVer  = $release.tag_name.TrimStart("v")
     $currentVer = Get-InstalledSingBoxVersion
 
-    if ($SkipIfLatest -and $currentVer -and ($currentVer -eq $latestVer)) {
-        Write-Ok "sing-box is already at the latest $label version (v$currentVer)."
+    if ($SkipIfLatest -and $currentVer -and ($currentVer -eq $latestVer) -and (Test-Path $ExePath)) {
+        Write-Ok "sing-box is already at the latest stable version (v$currentVer); keeping active connection untouched."
         return $false
     }
 
     $asset = $release.assets | Where-Object { $_.name -match "windows-$arch\.zip$" } | Select-Object -First 1
     if (-not $asset) { throw "Could not find windows-$arch asset in release $($release.tag_name)." }
 
-    New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
-    $zipFile = Join-Path $TempDir $asset.name
-    $tagType = if ($release.prerelease) { "pre-release" } else { "stable" }
-    Write-Info "Downloading $($asset.name) ($($release.tag_name) - $tagType)..."
-    $null = Invoke-SafeWebRequest -Uri $asset.browser_download_url -OutFile $zipFile -TimeoutSec 60
+    New-Item -ItemType Directory -Path $InstallDir, $TempDir -Force | Out-Null
+    $stageDir = Join-Path $TempDir ("core-stage-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
-    Verify-ReleaseSha256 -Release $release -AssetName $asset.name -LocalZipPath $zipFile
+    $zipFile    = Join-Path $stageDir $asset.name
+    $extractDir = Join-Path $stageDir "extracted"
+    $wasRunning = ((Get-RunnerState) -eq "Running")
+    $hasBackup  = $false
 
-    $extractDir = Join-Path $TempDir "extracted"
-    Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force
-    $extractedExe = Get-ChildItem -Path $extractDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
-    if (-not $extractedExe) { throw "sing-box.exe not found inside archive." }
+    try {
+        Write-Info "Downloading $($asset.name) ($($release.tag_name)) while active connection stays online..."
+        $null = Invoke-SafeWebRequest -Uri $asset.browser_download_url -OutFile $zipFile -TimeoutSec 60
+        Verify-ReleaseSha256 -Release $release -AssetName $asset.name -LocalZipPath $zipFile
 
-    Stop-RunnerCleanly
-    if (Test-Path $ExePath) {
-        Copy-Item -Path $ExePath -Destination $BackupExe -Force
-        Write-Info "Backed up previous core binary to $BackupExe"
+        Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force
+        $extractedExe = Get-ChildItem -Path $extractDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+        if (-not $extractedExe) { throw "sing-box.exe not found inside archive." }
+
+        if (Test-Path $TargetConfig) {
+            Write-Info "Validating config.json against staged sing-box v$latestVer before cutover..."
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $chkOut = & $extractedExe.FullName check -c $TargetConfig -D $InstallDir 2>&1
+                $chkCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($chkCode -ne 0) {
+                throw "Staged sing-box v$latestVer failed config validation (current core left running):`n$($chkOut -join "`n")"
+            }
+        }
+
+        if (Test-Path $ExePath) {
+            if (Test-Path $BackupExe) { Remove-Item -Path $BackupExe -Force -ErrorAction SilentlyContinue }
+            Move-Item -Path $ExePath -Destination $BackupExe -Force
+            $hasBackup = $true
+        }
+
+        Copy-Item -Path $extractedExe.FullName -Destination $ExePath -Force
+        Protect-SensitiveFile $ExePath
+
+        if ($wasRunning) {
+            Write-Info "Swapping active core to v$latestVer (sub-second handover)..."
+            Stop-RunnerCleanly
+            Start-And-VerifyRunner
+        }
+
+        Write-Ok "Installed sing-box $($release.tag_name) to $ExePath"
+        return $true
     }
-
-    Copy-Item -Path $extractedExe.FullName -Destination $ExePath -Force
-Write-Ok "Installed sing-box $($release.tag_name) ($tagType) to $ExePath"
-    return $true
+    catch {
+        Write-Warn "Core update to v$latestVer failed: $_"
+        if ($hasBackup -and (Test-Path $BackupExe)) {
+            Write-Warn "Rolling back to previous sing-box.exe.bak..."
+            Stop-RunnerCleanly
+            Move-Item -Path $BackupExe -Destination $ExePath -Force
+            if ($wasRunning) { Start-And-VerifyRunner }
+        }
+        throw
+    }
+    finally {
+        Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Test-SingBoxConfigFile([string]$PathToCheck) {
@@ -2052,7 +2109,16 @@ function Get-ConfiguredTunInterfaceNames {
 
 function Clear-OrphanedTunAdapters {
     if ((Get-SingBoxProcesses).Count -gt 0) { return }
-    $tunNames = Get-ConfiguredTunInterfaceNames
+    $tunNames = @(Get-ConfiguredTunInterfaceNames)
+    if ($tunNames.Count -eq 0) { return }
+
+    $lingering = $false
+    foreach ($ifName in $tunNames) {
+        if (Get-NetAdapter -IncludeHidden -Name "*$ifName*" -ErrorAction SilentlyContinue) {
+            $lingering = $true; break
+        }
+    }
+    if (-not $lingering) { return }
 
     $ghostDevices = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {
         $dev = $_
@@ -2071,12 +2137,11 @@ function Clear-OrphanedTunAdapters {
         $connKey = Join-Path $_.PSPath "Connection"
         $ifName  = (Get-ItemProperty -Path $connKey -Name "Name" -ErrorAction SilentlyContinue).Name
         if ($ifName -and ($tunNames -contains $ifName)) {
-            Write-Info "Cleaning stale network profile registry entry for '$ifName'..."
             Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
-    $tunDeadline = (Get-Date).AddSeconds(3)
+    $tunDeadline = (Get-Date).AddSeconds(2)
     while ((Get-Date) -lt $tunDeadline) {
         $stillExists = $false
         foreach ($ifName in $tunNames) {
@@ -2085,27 +2150,27 @@ function Clear-OrphanedTunAdapters {
             }
         }
         if (-not $stillExists) { break }
-        Start-Sleep -Milliseconds 250
+        Start-Sleep -Milliseconds 50
     }
 }
 
 function Stop-RunnerCleanly {
     $task = Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
     $hadTaskRunning = ($task -and $task.State -eq "Running")
-    $hadProcs       = ((Get-SingBoxProcesses).Count -gt 0)
+    $procs = @(Get-SingBoxProcesses)
     if ($hadTaskRunning) { Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue }
 
-    if ($hadTaskRunning -or $hadProcs) {
-        $deadline = (Get-Date).AddSeconds(4)
+    if ($hadTaskRunning -or $procs.Count -gt 0) {
+        $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        $deadline = (Get-Date).AddSeconds(3)
         while ((Get-Date) -lt $deadline) {
-            if ((Get-SingBoxProcesses).Count -eq 0) { break }
-            Start-Sleep -Milliseconds 250
+            if (@(Get-SingBoxProcesses).Count -eq 0) { break }
+            Start-Sleep -Milliseconds 50
         }
-        Get-Process -Name "sing-box" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -and ($_.CommandLine -like "*sing-box.exe*") } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds 50
     }
     Clear-OrphanedTunAdapters
 }
@@ -2473,22 +2538,30 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 
         "update-core" {
             if (-not (Test-Path $ExePath)) { throw "sing-box is not installed in $InstallDir." }
-            $channel = "stable"
-            if ((Install-SingBoxBinary -SkipIfLatest -Channel $channel) -and (Test-Path $TargetConfig)) {
-                Test-SingBoxConfigFile $TargetConfig
-                Start-And-VerifyRunner
-            }
+            $null = Install-SingBoxBinary -SkipIfLatest -Channel "stable"
             return $false
         }
 
         "update" {
             $scriptRefreshed = $false
-            try { $scriptRefreshed = Update-ManagerScript } catch { Write-Warn "Manager script update check failed: $_" }
+            $coreJob = $null
             if (Test-Path $ExePath) {
-                $channel = "stable"
-                if ((Install-SingBoxBinary -SkipIfLatest -Channel $channel) -and (Test-Path $TargetConfig)) {
-                    Test-SingBoxConfigFile $TargetConfig
-                    Start-And-VerifyRunner
+                $coreJob = Start-Job -ScriptBlock {
+                    param($Url)
+                    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                    Invoke-RestMethod -Uri $Url -Headers @{ "User-Agent" = "sing-box-manager" } -TimeoutSec 15
+                } -ArgumentList "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+            }
+
+            try { $scriptRefreshed = Update-ManagerScript } catch { Write-Warn "Manager script update check failed: $_" }
+
+            if ($coreJob) {
+                try {
+                    $prefetchedRel = Receive-Job -Job $coreJob -Wait -AutoRemoveJob -ErrorAction Stop
+                    $null = Install-SingBoxBinary -SkipIfLatest -Channel "stable" -PrefetchedRelease $prefetchedRel
+                } catch {
+                    Remove-Job -Job $coreJob -Force -ErrorAction SilentlyContinue
+                    $null = Install-SingBoxBinary -SkipIfLatest -Channel "stable"
                 }
             } else {
                 Write-Warn "sing-box core is not installed in $InstallDir yet; skipped core update."
