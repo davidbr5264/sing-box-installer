@@ -61,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.5.5"
+$ScriptVersion       = "2.5.6"
 $ConfigSchemaVersion = 2
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -266,6 +266,37 @@ function Protect-SensitiveFile([string]$TargetPath) {
         & icacls.exe $TargetPath /inheritance:r /grant:r "*S-1-5-18:$perm" "*S-1-5-32-544:$perm" 2>$null | Out-Null
     } catch {
         Write-Warn "Could not tighten ACLs on ${TargetPath}: $_"
+    }
+}
+
+function Invoke-AtomicFileReplace {
+    param(
+        [Parameter(Mandatory = $true)][string]$StagedPath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [string]$BackupPath = "",
+        [switch]$RestrictAcl
+    )
+    $destDir = Split-Path -Parent $DestinationPath
+    if ($destDir) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+    $localTmp = "$DestinationPath.tmp"
+
+    Copy-Item -Path $StagedPath -Destination $localTmp -Force
+    if ($BackupPath -and (Test-Path $DestinationPath)) {
+        Copy-Item -Path $DestinationPath -Destination $BackupPath -Force
+        if ($RestrictAcl) { Protect-SensitiveFile $BackupPath }
+    }
+    try {
+        Move-Item -Path $localTmp -Destination $DestinationPath -Force
+        if ($RestrictAcl) { Protect-SensitiveFile $DestinationPath }
+    } catch {
+        Remove-Item -Path $localTmp -Force -ErrorAction SilentlyContinue
+        if ($BackupPath -and (Test-Path $BackupPath) -and (-not (Test-Path $DestinationPath))) {
+            Copy-Item -Path $BackupPath -Destination $DestinationPath -Force
+            if ($RestrictAcl) { Protect-SensitiveFile $DestinationPath }
+        }
+        throw
+    } finally {
+        Remove-Item -Path $StagedPath -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -819,10 +850,7 @@ function Apply-BypassRulesToConfigFile {
 
         if (Test-Path $ExePath) { Test-SingBoxConfigFile $staged }
 
-        Copy-Item -Path $ConfigFilePath -Destination $BackupConfig -Force
-        Protect-SensitiveFile $BackupConfig
-        Move-Item -Path $staged -Destination $ConfigFilePath -Force
-        Protect-SensitiveFile $ConfigFilePath
+        Invoke-AtomicFileReplace -StagedPath $staged -DestinationPath $ConfigFilePath -BackupPath $BackupConfig -RestrictAcl
 
         $wasRunning = ((Get-RunnerState) -eq "Running")
         if ($wasRunning) {
@@ -869,6 +897,7 @@ function Invoke-ConfigSyntaxUpgrade {
                 $props = @($inb.PSObject.Properties.Name)
                 if ($is115Plus -and ($props -contains "stack"))   { $inb.PSObject.Properties.Remove("stack") }
                 if ($props -contains "endpoint_independent_nat") { $inb.PSObject.Properties.Remove("endpoint_independent_nat") }
+                if ($props -contains "udp_fragment")             { $inb.PSObject.Properties.Remove("udp_fragment") }
             }
         }
     }
@@ -944,10 +973,7 @@ function Invoke-ConfigSyntaxUpgrade {
     $wasRunning = ((Get-RunnerState) -eq "Running")
     if ($wasRunning) { Stop-RunnerCleanly }
 
-    Copy-Item -Path $TargetConfig -Destination $BackupConfig -Force
-    Protect-SensitiveFile $BackupConfig
-    Move-Item -Path $staged -Destination $TargetConfig -Force
-    Protect-SensitiveFile $TargetConfig
+    Invoke-AtomicFileReplace -StagedPath $staged -DestinationPath $TargetConfig -BackupPath $BackupConfig -RestrictAcl
 
     $cacheDbPath = Join-Path $InstallDir "cache.db"
     if (Test-Path $cacheDbPath) { Remove-Item -Path $cacheDbPath -Force -ErrorAction SilentlyContinue }
@@ -1490,17 +1516,17 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     $routeRuleList.Add([ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" })
     $routeRuleList.Add([ordered]@{ port = @(53); action = "hijack-dns"; process_name = @("sing-box.exe") })
     $routeRuleList.Add([ordered]@{ outbound = "direct"; process_name = @("sing-box.exe") })
-    $routeRuleList.Add([ordered]@{ action = "sniff"; timeout = "300ms" })
+    $routeRuleList.Add([ordered]@{ action = "sniff"; timeout = "150ms" })
     $routeRuleList.Add([ordered]@{
         type   = "logical"
         mode   = "or"
         rules  = @([ordered]@{ port = @(53) }, [ordered]@{ protocol = @("dns") })
         action = "hijack-dns"
     })
+    $routeRuleList.Add([ordered]@{ outbound = "direct"; ip_is_private = $true })
     if ($proxyIpCidrs.Count -gt 0) {
         $routeRuleList.Add([ordered]@{ outbound = "direct"; ip_cidr = @($proxyIpCidrs) })
     }
-    $routeRuleList.Add([ordered]@{ outbound = "direct"; ip_is_private = $true })
     $bypassRouteEntries = New-BypassRuleEntries -Lists $lists -ActionKey "outbound" -ActionTarget "direct"
     foreach ($entry in @($bypassRouteEntries)) {
         if ($entry -is [System.Array]) {
@@ -1556,8 +1582,8 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     }
 
     $dnsServers = @($directDnsServers) + @(
-        (New-DoTServer -Tag "remote_dns"        -ServerIp "8.8.8.8" -Sni "dns.google" -Detour "proxy"),
-        (New-DoTServer -Tag "remote_dns_backup" -ServerIp "8.8.4.4" -Sni "dns.google" -Detour "proxy")
+        (New-DoHServer -Tag "remote_dns"        -ServerIp "8.8.8.8" -Sni "dns.google" -Detour "proxy"),
+        (New-DoHServer -Tag "remote_dns_backup" -ServerIp "8.8.4.4" -Sni "dns.google" -Detour "proxy")
     )
 
     $dnsStrategy = if ($EnableIpv6) { "prefer_ipv4" } else { "ipv4_only" }
@@ -1727,12 +1753,7 @@ function Install-StagedManagerScript {
         return $false
     }
 
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    if (Test-Path $LocalScript) {
-        Copy-Item -Path $LocalScript -Destination $BackupScript -Force
-        Protect-SensitiveFile $BackupScript
-    }
-    Move-Item -Path $StagedPath -Destination $LocalScript -Force
+    Invoke-AtomicFileReplace -StagedPath $StagedPath -DestinationPath $LocalScript -BackupPath $BackupScript -RestrictAcl
     Save-ScriptMetadata -Version $newVer -Sha256 $newHash -CommitSha $CommitSha -Source $SourceLabel
     Ensure-CliWrapperAndPath
 
@@ -1794,14 +1815,17 @@ function Update-ManagerScript {
         }
 
         try {
-            $contentObj = Invoke-SafeRestMethod -Uri "https://api.github.com/repos/$($spec.Owner)/$($spec.Repo)/contents/$($spec.Path)" -TimeoutSec 15
+            $encRef     = [Uri]::EscapeDataString($spec.Ref)
+            $contentObj = Invoke-SafeRestMethod -Uri "https://api.github.com/repos/$($spec.Owner)/$($spec.Repo)/contents/$($spec.Path)?ref=$encRef" -TimeoutSec 15
             if ($contentObj -and $contentObj.content -and ($contentObj.encoding -eq "base64")) {
                 [System.IO.File]::WriteAllBytes($staged, [Convert]::FromBase64String(($contentObj.content -replace '\s+', '')))
                 return (Install-StagedManagerScript -StagedPath $staged -CommitSha $commitSha -SourceLabel "api.github.com/contents")
             }
             throw "Unexpected payload from GitHub Contents API."
         } catch {
-            $errors += "api.github.com/contents: $_"
+            $msg = "$_"
+            if ($msg -match "403|429|rate limit") { $msg += " (GitHub API rate limit reached; retry in a few minutes)" }
+            $errors += "api.github.com/contents: $msg"
             Remove-Item $staged -Force -ErrorAction SilentlyContinue
         }
 
@@ -2034,12 +2058,9 @@ function Stage-And-InstallConfig([string]$SourceInput) {
     Test-SingBoxConfigFile $stagedConfig
 
     if (Test-Path $TargetConfig) {
-        Copy-Item -Path $TargetConfig -Destination $BackupConfig -Force
-        Protect-SensitiveFile $BackupConfig
         Write-Info "Backed up previous config to $BackupConfig"
     }
-    Move-Item -Path $stagedConfig -Destination $TargetConfig -Force
-    Protect-SensitiveFile $TargetConfig
+    Invoke-AtomicFileReplace -StagedPath $stagedConfig -DestinationPath $TargetConfig -BackupPath $BackupConfig -RestrictAcl
     Clear-WindowsDnsCacheQuietly
 
     if ($isRemote) { Set-SavedConfigSourceUrl $trimmedInput }
@@ -2234,9 +2255,10 @@ function Start-And-VerifyRunner {
     Start-ScheduledTask -TaskName $ServiceName
 
     $state = "Stopped"
-    for ($i = 0; $i -lt 6; $i++) {
-        Start-Sleep -Milliseconds 500
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 200
         $state = Get-RunnerState
+        if ($state -eq "Running") { break }
     }
     if (Test-Path $LogFile) { Protect-SensitiveFile $LogFile }
 
@@ -2289,7 +2311,7 @@ function Test-ProxyConnectivity {
     foreach ($t in $targets) {
         try {
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $reqParams = @{ Uri = "https://www.cloudflare.com/cdn-cgi/trace"; TimeoutSec = 8; UseBasicParsing = $true }
+            $reqParams = @{ Uri = "https://www.cloudflare.com/cdn-cgi/trace"; TimeoutSec = 6; UseBasicParsing = $true }
             if ($t.Proxy) { $reqParams["Proxy"] = $t.Proxy }
             $resp = Invoke-WebRequest @reqParams
             $sw.Stop()
@@ -2315,7 +2337,10 @@ function Test-ProxyConnectivity {
         $cacheNote = if (Test-Path $cachePath) { "cache.db: $([math]::Round((Get-Item $cachePath).Length / 1KB, 1)) KB" } else { "cache.db: pending" }
         $prioList = @(Get-SingBoxProcesses | ForEach-Object { $_.PriorityClass } | Select-Object -Unique)
         $prioNote = if ($prioList.Count -gt 0) { " | Priority: $($prioList -join ',')" } else { "" }
-        Write-Ok "TUN DNS Lookup  -> www.cloudflare.com ($($resolvedIps[0])) in $([math]::Round($dnsSw.Elapsed.TotalMilliseconds))ms ($cacheNote$prioNote)"
+        $v4Count  = @($resolvedIps | Where-Object { $_ -notmatch ':' }).Count
+        $v6Count  = @($resolvedIps | Where-Object { $_ -match ':' }).Count
+        $addrNote = "A:$v4Count, AAAA:$v6Count"
+        Write-Ok "TUN DNS Lookup  -> www.cloudflare.com ($($resolvedIps[0]) | $addrNote) in $([math]::Round($dnsSw.Elapsed.TotalMilliseconds))ms ($cacheNote$prioNote)"
     } catch {
         Write-Warn "TUN DNS Lookup  -> Failed: $(Remove-SensitiveTokensFromText "$_")"
     }
