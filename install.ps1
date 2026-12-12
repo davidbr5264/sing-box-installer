@@ -61,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.5.3"
+$ScriptVersion       = "2.5.4"
 $ConfigSchemaVersion = 2
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -716,7 +716,7 @@ function Merge-BypassRulesIntoConfigObject {
             $prefixDnsRules += [pscustomobject]([ordered]@{ action = "predefined"; rcode = "NOERROR"; query_type = @(64, 65) })
         }
         $newDnsRules = New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget $directDnsTag -IncludeRouteAction
-        $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($prefixDnsRules + $newDnsRules + $existingDnsRules) -Force
+        $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @(@($prefixDnsRules) + @($newDnsRules) + @($existingDnsRules)) -Force
     }
 
     if ($CfgObj.inbounds) {
@@ -1477,7 +1477,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     if ($proxyDomains.Count -gt 0) {
         $dnsRules += [ordered]@{ action = "route"; domain = @($proxyDomains); server = "direct_dns" }
     }
-    $dnsRules += @(New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget "direct_dns" -IncludeRouteAction)
+    $dnsRules += (New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget "direct_dns" -IncludeRouteAction)
 
     $routeRules = @(
         [ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" },
@@ -1495,7 +1495,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         $routeRules += [ordered]@{ outbound = "direct"; ip_cidr = @($proxyIpCidrs) }
     }
     $routeRules += [ordered]@{ outbound = "direct"; ip_is_private = $true }
-    $routeRules += @(New-BypassRuleEntries -Lists $lists -ActionKey "outbound" -ActionTarget "direct")
+    $routeRules += (New-BypassRuleEntries -Lists $lists -ActionKey "outbound" -ActionTarget "direct")
     $routeRules += @(
         [ordered]@{ network = @("udp"); port = @(135, 137, 138, 139, 443, 5353); action = "reject" },
         [ordered]@{ ip_cidr = @("224.0.0.0/3", "ff00::/8"); action = "reject" },
@@ -1563,6 +1563,28 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     if (-not (Test-SingBoxVersionAtLeast -Major 1 -Minor 15)) {
         $tunInbound["stack"] = "mixed"
     }
+
+    $flatDnsRules = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @($dnsRules)) {
+        if ($null -eq $item) { continue }
+        if ($item -is [System.Collections.IEnumerable] -and -not ($item -is [System.Collections.IDictionary]) -and -not ($item -is [string])) {
+            foreach ($sub in $item) { if ($null -ne $sub) { $flatDnsRules.Add($sub) } }
+        } else {
+            $flatDnsRules.Add($item)
+        }
+    }
+    $dnsRules = @($flatDnsRules)
+
+    $flatRouteRules = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @($routeRules)) {
+        if ($null -eq $item) { continue }
+        if ($item -is [System.Collections.IEnumerable] -and -not ($item -is [System.Collections.IDictionary]) -and -not ($item -is [string])) {
+            foreach ($sub in $item) { if ($null -ne $sub) { $flatRouteRules.Add($sub) } }
+        } else {
+            $flatRouteRules.Add($item)
+        }
+    }
+    $routeRules = @($flatRouteRules)
 
     $configObj = [ordered]@{
         log = [ordered]@{ level = "warn"; timestamp = $true }
