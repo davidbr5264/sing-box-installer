@@ -61,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.5.2"
+$ScriptVersion       = "2.5.3"
 $ConfigSchemaVersion = 2
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -2161,7 +2161,7 @@ function Stop-RunnerCleanly {
     if ($hadTaskRunning) { Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue }
 
     if ($hadTaskRunning -or $procs.Count -gt 0) {
-        $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        $procs | ForEach-Object { if ($_.Id) { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } }
         $deadline = (Get-Date).AddSeconds(3)
         while ((Get-Date) -lt $deadline) {
             if (@(Get-SingBoxProcesses).Count -eq 0) { break }
