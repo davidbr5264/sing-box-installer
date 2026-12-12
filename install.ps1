@@ -40,7 +40,7 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateSet("cloudflare", "quad9", "google", "local")]
-    [string]$DirectDns = "cloudflare",
+    [string]$DirectDns = "local",
 
     [Parameter(Mandatory = $false)]
     [switch]$EnableIpv6,
@@ -61,7 +61,7 @@ param(
     [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 )
 
-$ScriptVersion      = "2.4.6"
+$ScriptVersion      = "2.4.7"
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -108,7 +108,7 @@ if (-not $isAdmin) {
     if ($VlessUrl)                            { $fwd["VlessUrl"]         = $VlessUrl }
     if ($flatDomains.Count -gt 0)             { $fwd["BypassDomains"]    = $flatDomains }
     if ($flatApps.Count -gt 0)                { $fwd["BypassApps"]       = $flatApps }
-    if ($DirectDns -ne "cloudflare")          { $fwd["DirectDns"]        = $DirectDns }
+    if ($DirectDns -ne "local")               { $fwd["DirectDns"]        = $DirectDns }
     if ($EnableIpv6)                          { $fwd["EnableIpv6"]       = $true }
     if ($EnableMux)                           { $fwd["EnableMux"]        = $true }
     if ($PreRelease)                          { $fwd["PreRelease"]       = $true }
@@ -668,15 +668,20 @@ function Merge-BypassRulesIntoConfigObject {
             $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "servers" -Value @([pscustomobject]([ordered]@{ type = "local"; tag = "direct_dns" })) -Force
         }
 
-        $existingDnsRules = @(); $hasHttpsReject = $false
+        $existingDnsRules = @(); $hasSvcbNoError = $false
         if ($CfgObj.dns.rules) {
             foreach ($r in $CfgObj.dns.rules) {
                 $cleaned = Remove-ManagedBypassItemsFromRule -Rule $r -ActionKey "server" -ActionTarget $directDnsTag `
                     -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet -KnownProcRegexSet $knownProcRegexSet
                 if ($null -ne $cleaned) {
                     $cProps = @($cleaned.PSObject.Properties.Name)
-                    if (($cProps -contains "action") -and ("$($cleaned.action)" -eq "reject") -and ($cProps -contains "query_type") -and ($cleaned.query_type -contains "HTTPS")) {
-                        $hasHttpsReject = $true
+                    if (($cProps -contains "query_type") -and ($cleaned.query_type -contains "HTTPS")) {
+                        if (($cProps -contains "action") -and ("$($cleaned.action)" -eq "reject")) {
+                            continue
+                        }
+                        if (($cProps -contains "action") -and ("$($cleaned.action)" -eq "predefined") -and ("$($cleaned.rcode)" -eq "NOERROR")) {
+                            $hasSvcbNoError = $true
+                        }
                     }
                     $existingDnsRules += $cleaned
                 }
@@ -684,8 +689,8 @@ function Merge-BypassRulesIntoConfigObject {
         }
 
         $prefixDnsRules = @()
-        if (-not $hasHttpsReject -and ($lists.HasDomains -or $lists.HasApps)) {
-            $prefixDnsRules += [pscustomobject]([ordered]@{ query_type = @("HTTPS"); action = "reject" })
+        if (-not $hasSvcbNoError -and ($lists.HasDomains -or $lists.HasApps)) {
+            $prefixDnsRules += [pscustomobject]([ordered]@{ query_type = @("SVCB", "HTTPS"); action = "predefined"; rcode = "NOERROR" })
         }
         $newDnsRules = New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget $directDnsTag -IncludeRouteAction
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($prefixDnsRules + $newDnsRules + $existingDnsRules) -Force
@@ -875,18 +880,28 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
         }
         $revMap   = ($cfg.dns -and $cfg.dns.reverse_mapping -eq $true)
         $findProc = ($cfg.route -and $cfg.route.find_process -eq $true)
-        $hasUdp   = $false; $dohTlsHardened = $false
+        $hasUdp = $false; $dohTlsHardened = $false; $directDnsType = "missing"; $svcbHttpsMode = "none"
         if ($cfg.dns -and $cfg.dns.servers) {
             foreach ($s in $cfg.dns.servers) {
                 if ($s.type -eq "udp") { $hasUdp = $true }
+                if ($s.tag -eq "direct_dns") { $directDnsType = "$($s.type)" }
                 if ($s.tag -eq "remote_dns" -and ($s.type -in @("tls", "https")) -and $s.tls -and $s.tls.min_version -eq "1.3" -and $s.tls.utls -and $s.tls.utls.enabled) {
                     $dohTlsHardened = $true
+                }
+            }
+        }
+        if ($cfg.dns -and $cfg.dns.rules) {
+            foreach ($dr in $cfg.dns.rules) {
+                if ($dr.query_type -and ($dr.query_type -contains "HTTPS")) {
+                    $svcbHttpsMode = if ($dr.action -eq "predefined" -and $dr.rcode -eq "NOERROR") { "NOERROR" } else { "$($dr.action)" }
+                    break
                 }
             }
         }
         Write-Host "  Sniff Rule      : $hasSniffRule" -ForegroundColor $(if ($hasSniffRule) { "Green" } else { "Red" })
         Write-Host "  reverse_mapping : $revMap" -ForegroundColor $(if ($revMap) { "Green" } else { "Red" })
         Write-Host "  find_process    : $findProc" -ForegroundColor $(if ($findProc) { "Green" } else { "Yellow" })
+        Write-Host "  Direct DNS      : $directDnsType (SVCB/HTTPS=$svcbHttpsMode)" -ForegroundColor $(if ($directDnsType -eq "local" -and $svcbHttpsMode -eq "NOERROR") { "Green" } else { "Yellow" })
         Write-Host "  DoH Hardening   : TLS1.3+uTLS=$dohTlsHardened | No-UDP-Bootstrap=$(-not $hasUdp) | Port853-Drop=$blocksExternalDns" -ForegroundColor $(if ($dohTlsHardened -and -not $hasUdp -and $blocksExternalDns) { "Green" } else { "Yellow" })
         Write-Host "  Direct Rules    : $directRuleCount domain route rule(s) in config.json" -ForegroundColor $(if ($directRuleCount -gt 0) { "Green" } else { "Red" })
     }
@@ -1310,7 +1325,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
 
     $ncsiDomains = @("dns.msftncsi.com", "www.msftconnecttest.com")
     $dnsRules = @(
-        [ordered]@{ query_type = @("HTTPS"); action = "reject" },
+        [ordered]@{ query_type = @("SVCB", "HTTPS"); action = "predefined"; rcode = "NOERROR" },
         [ordered]@{ action = "route"; domain = $ncsiDomains; server = "direct_dns" }
     )
     if ($proxyDomains.Count -gt 0) {
@@ -1319,15 +1334,16 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     $dnsRules += @(New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget "direct_dns" -IncludeRouteAction)
 
     $routeRules = @(
+        [ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" },
+        [ordered]@{ port = @(53); action = "hijack-dns"; process_name = @("sing-box.exe") },
+        [ordered]@{ outbound = "direct"; process_name = @("sing-box.exe") },
         [ordered]@{ action = "sniff"; timeout = "300ms" },
         [ordered]@{
             type   = "logical"
             mode   = "or"
             rules  = @([ordered]@{ port = @(53) }, [ordered]@{ protocol = @("dns") })
             action = "hijack-dns"
-        },
-        [ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" },
-        [ordered]@{ outbound = "direct"; process_name = @("sing-box.exe") }
+        }
     )
     if ($proxyIpCidrs.Count -gt 0) {
         $routeRules += [ordered]@{ outbound = "direct"; ip_cidr = @($proxyIpCidrs) }
@@ -1643,7 +1659,7 @@ function Restart-ManagerScript {
     Start-Sleep -Milliseconds 600
 
     $reloadArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$LocalScript`"")
-    if ($DirectDns -ne "cloudflare")                 { $reloadArgs += @("-DirectDns", "`"$DirectDns`"") }
+    if ($DirectDns -ne "local")                      { $reloadArgs += @("-DirectDns", "`"$DirectDns`"") }
     if ($EnableIpv6)                            { $reloadArgs += "-EnableIpv6" }
     if ($EnableMux)                             { $reloadArgs += "-EnableMux" }
     if ($PreRelease)                            { $reloadArgs += "-PreRelease" }
