@@ -20,7 +20,7 @@
 
 param(
     [Parameter(Mandatory = $false)]
-    [ValidateSet("", "install", "import-vless", "add-bypass", "remove-bypass", "list-bypass", "test-bypass", "update", "update-script", "update-core", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
+    [ValidateSet("", "install", "import-vless", "upgrade-config", "add-bypass", "remove-bypass", "list-bypass", "test-bypass", "update", "update-script", "update-core", "restart", "start", "stop", "status", "edit", "logs", "errors", "check-ip", "refresh-config", "rollback", "uninstall")]
     [string]$Action = "",
 
     [Parameter(Mandatory = $false)]
@@ -58,10 +58,14 @@ param(
     [string]$ServiceName = "sing-box",
 
     [Parameter(Mandatory = $false)]
-    [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
+    [string]$ScriptUrl = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion      = "2.4.7"
+$ScriptVersion       = "2.4.8"
+$ConfigSchemaVersion = 2
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
@@ -116,6 +120,7 @@ if (-not $isAdmin) {
     if ($InstallDir -ne $DefaultInstallDir)   { $fwd["InstallDir"]       = $InstallDir }
     if ($ServiceName -ne $DefaultServiceName) { $fwd["ServiceName"]      = $ServiceName }
     if ($ScriptUrl -ne $DefaultScriptUrl)     { $fwd["ScriptUrl"]        = $ScriptUrl }
+    if ($PromptConfigUpgrade)                  { $fwd["PromptConfigUpgrade"] = $true }
 
     if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
         $fileArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
@@ -809,6 +814,122 @@ function Apply-BypassRulesToConfigFile {
     } else {
         [System.IO.File]::WriteAllText($ConfigFilePath, $newJson, (New-Object System.Text.UTF8Encoding($false)))
     }
+}
+
+function Get-ScriptConfigSchemaVersion([string]$FilePath) {
+    if (-not (Test-Path $FilePath)) { return 0 }
+    try {
+        $head = (Get-Content -Path $FilePath -TotalCount 80 -ErrorAction SilentlyContinue) -join "`n"
+        if ($head -match '\$ConfigSchemaVersion\s*=\s*(\d+)') { return [int]$Matches[1] }
+    } catch {}
+    return 1
+}
+
+function Invoke-ConfigSyntaxUpgrade {
+    param([switch]$SkipPrompt)
+
+    if (-not (Test-Path $TargetConfig)) {
+        Write-Warn "No config.json found at $TargetConfig. Nothing to upgrade."
+        return
+    }
+
+    Write-Info "Inspecting $TargetConfig for sing-box schema updates (Schema v$ConfigSchemaVersion)..."
+    $cfg = (Get-Content -Path $TargetConfig -Raw -Encoding UTF8) | ConvertFrom-Json -ErrorAction Stop
+
+    # 1. Clean deprecated TUN fields (stack on 1.15+, endpoint_independent_nat no-op since 1.11)
+    $is115Plus = Test-SingBoxVersionAtLeast -Major 1 -Minor 15
+    if ($cfg.inbounds) {
+        foreach ($inb in @($cfg.inbounds)) {
+            if ($inb.type -eq "tun") {
+                $props = @($inb.PSObject.Properties.Name)
+                if ($is115Plus -and ($props -contains "stack"))   { $inb.PSObject.Properties.Remove("stack") }
+                if ($props -contains "endpoint_independent_nat") { $inb.PSObject.Properties.Remove("endpoint_independent_nat") }
+            }
+        }
+    }
+
+    # 2. Upgrade DNS block to 1.14+ schema (remove detour="direct", independent_cache, legacy HTTPS reject)
+    if ($cfg.dns) {
+        $dnsProps = @($cfg.dns.PSObject.Properties.Name)
+        if ($dnsProps -contains "independent_cache") { $cfg.dns.PSObject.Properties.Remove("independent_cache") }
+        foreach ($boolProp in @("optimistic", "reverse_mapping")) {
+            if (-not ($dnsProps -contains $boolProp)) {
+                $cfg.dns | Add-Member -MemberType NoteProperty -Name $boolProp -Value $true
+            } else {
+                $cfg.dns.$boolProp = $true
+            }
+        }
+        if ($cfg.dns.servers) {
+            foreach ($srv in @($cfg.dns.servers)) {
+                $sProps = @($srv.PSObject.Properties.Name)
+                if (($sProps -contains "detour") -and ("$($srv.detour)" -eq "direct")) {
+                    $srv.PSObject.Properties.Remove("detour")
+                }
+            }
+        }
+        if ($cfg.dns.rules) {
+            $upgradedDnsRules = @()
+            foreach ($r in @($cfg.dns.rules)) {
+                $rProps = @($r.PSObject.Properties.Name)
+                if (($rProps -contains "query_type") -and ($rProps -contains "action") -and ($r.action -eq "reject") -and (@($r.query_type) -contains "HTTPS")) {
+                    $upgradedDnsRules += [PSCustomObject]@{ query_type = @(64, 65); action = "predefined"; rcode = "NOERROR" }
+                } else {
+                    $upgradedDnsRules += $r
+                }
+            }
+            $cfg.dns.rules = $upgradedDnsRules
+        }
+    }
+
+    # 3. Upgrade Route & Experimental blocks (find_process, default_domain_resolver, store_dns)
+    if ($cfg.route) {
+        $rtProps = @($cfg.route.PSObject.Properties.Name)
+        if (-not ($rtProps -contains "find_process")) {
+            $cfg.route | Add-Member -MemberType NoteProperty -Name "find_process" -Value $true
+        } else {
+            $cfg.route.find_process = $true
+        }
+        if (-not ($rtProps -contains "default_domain_resolver")) {
+            $hasDirectDns = $cfg.dns -and $cfg.dns.servers -and ($null -ne ($cfg.dns.servers | Where-Object { $_.tag -eq "direct_dns" } | Select-Object -First 1))
+            if ($hasDirectDns) {
+                $dnsStrat = if ($EnableIpv6) { "prefer_ipv4" } else { "ipv4_only" }
+                $cfg.route | Add-Member -MemberType NoteProperty -Name "default_domain_resolver" -Value ([PSCustomObject]@{ server = "direct_dns"; strategy = $dnsStrat })
+            }
+        }
+    }
+    if ($cfg.experimental -and $cfg.experimental.cache_file) {
+        $cfProps = @($cfg.experimental.cache_file.PSObject.Properties.Name)
+        if ($cfProps -contains "store_rdrc") {
+            $cfg.experimental.cache_file.PSObject.Properties.Remove("store_rdrc")
+            if (-not ($cfProps -contains "store_dns")) {
+                $cfg.experimental.cache_file | Add-Member -MemberType NoteProperty -Name "store_dns" -Value $true
+            }
+        }
+    }
+
+    # 4. Re-apply managed bypass rules cleanly while preserving all custom outbounds
+    $cfg = Merge-BypassRulesIntoConfigObject -CfgObj $cfg
+
+    # 5. Stage, validate via sing-box check, back up, clear cache.db, and restart if running
+    New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+    $staged = Join-Path $TempDir "config.upgraded.json"
+    [System.IO.File]::WriteAllText($staged, ($cfg | ConvertTo-Json -Depth 16), (New-Object System.Text.UTF8Encoding($false)))
+    if (Test-Path $ExePath) { Test-SingBoxConfigFile $staged }
+
+    $wasRunning = ((Get-RunnerState) -eq "Running")
+    if ($wasRunning) { Stop-RunnerCleanly }
+
+    Copy-Item -Path $TargetConfig -Destination $BackupConfig -Force
+    Protect-SensitiveFile $BackupConfig
+    Move-Item -Path $staged -Destination $TargetConfig -Force
+    Protect-SensitiveFile $TargetConfig
+
+    $cacheDbPath = Join-Path $InstallDir "cache.db"
+    if (Test-Path $cacheDbPath) { Remove-Item -Path $cacheDbPath -Force -ErrorAction SilentlyContinue }
+    Clear-WindowsDnsCacheQuietly
+    Write-Ok "Upgraded $TargetConfig to latest syntax (Schema v$ConfigSchemaVersion). Previous config backed up to $BackupConfig."
+
+    if ($wasRunning) { Start-And-VerifyRunner }
 }
 
 function Sync-BypassChange($MutationResult, [string]$FallbackMsg = "Saved bypass rules to $BypassStoreFile.") {
@@ -1558,7 +1679,9 @@ function Install-StagedManagerScript {
     $newHash = (Get-FileHash -Path $StagedPath -Algorithm SHA256).Hash
     $oldHash = if (Test-Path $LocalScript) { (Get-FileHash -Path $LocalScript -Algorithm SHA256).Hash } else { "" }
     $newVer  = Get-ScriptVersionFromFile $StagedPath
-    $oldVer  = if (Test-Path $LocalScript) { Get-ScriptVersionFromFile $LocalScript } else { $null }
+    $oldVer       = if (Test-Path $LocalScript) { Get-ScriptVersionFromFile $LocalScript } else { $null }
+    $oldSchemaVer = Get-ScriptConfigSchemaVersion $LocalScript
+    $newSchemaVer = Get-ScriptConfigSchemaVersion $StagedPath
 
     if ($newHash -eq $oldHash) {
         Remove-Item -Path $StagedPath -Force -ErrorAction SilentlyContinue
@@ -1578,6 +1701,7 @@ function Install-StagedManagerScript {
     Save-ScriptMetadata -Version $newVer -Sha256 $newHash -CommitSha $CommitSha -Source $SourceLabel
     Ensure-CliWrapperAndPath
 
+    if ($newSchemaVer -gt $oldSchemaVer) { $script:PendingConfigSchemaUpgrade = $true }
     $verTransition = if ($oldVer -and ($oldVer -ne $newVer)) { "v$oldVer -> v$newVer" } else { "v$newVer" }
     $commitNote    = if ($CommitSha) { " [commit $($CommitSha.Substring(0, [Math]::Min(7, $CommitSha.Length)))]" } else { "" }
     Write-Ok "Updated manager script ($verTransition$commitNote) via $SourceLabel."
@@ -1654,6 +1778,7 @@ function Update-ManagerScript {
 }
 
 function Restart-ManagerScript {
+    param([switch]$TriggerConfigUpgradePrompt)
     if (-not (Test-Path $LocalScript)) { return }
     Write-Info "Reloading updated manager script ($LocalScript)..."
     Start-Sleep -Milliseconds 600
@@ -1667,6 +1792,7 @@ function Restart-ManagerScript {
     if ($InstallDir -ne $DefaultInstallDir)     { $reloadArgs += @("-InstallDir", "`"$InstallDir`"") }
     if ($ServiceName -ne $DefaultServiceName)   { $reloadArgs += @("-ServiceName", "`"$ServiceName`"") }
     if ($ScriptUrl -ne $DefaultScriptUrl)       { $reloadArgs += @("-ScriptUrl", "`"$ScriptUrl`"") }
+    if ($TriggerConfigUpgradePrompt)             { $reloadArgs += "-PromptConfigUpgrade" }
 
     & powershell.exe @reloadArgs
 }
@@ -2288,6 +2414,18 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             Register-SingBoxTask
             $null = Sync-LocalScriptToInstallDir
 
+        if ($PromptConfigUpgrade -and (Test-Path $TargetConfig)) {
+            $PromptConfigUpgrade = $false
+            Write-Host ""
+            Write-Warn "The updated manager script includes new config.json syntax rules (Schema v$ConfigSchemaVersion)."
+            $ans = Read-Host "Upgrade existing config.json syntax now while preserving outbounds? [Y/n]"
+            if ([string]::IsNullOrWhiteSpace($ans) -or ($ans.Trim().ToLower() -in @("y", "yes"))) {
+                Invoke-ConfigSyntaxUpgrade
+            } else {
+                Write-Info "Skipped config.json upgrade. Run menu [9] or '-Action upgrade-config' anytime."
+            }
+        }
+
             if (Test-Path $TargetConfig) {
                 Protect-SensitiveFile $TargetConfig
                 Test-SingBoxConfigFile $TargetConfig
@@ -2396,6 +2534,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
         }
 
         "refresh-config" { Invoke-ConfigRefresh }
+        "upgrade-config" { Invoke-ConfigSyntaxUpgrade }
         "rollback"       { Invoke-RollbackInteractive -TargetMode "auto" }
         "check-ip"       { Test-ProxyConnectivity }
         "logs"           { Show-LogView -Mode "live" }
@@ -2454,6 +2593,9 @@ try {
     if ($Action) {
         $chan = if ($PreRelease) { "prerelease" } else { Get-ReleaseChannel }
         $null = Invoke-Action -SelectedAction $Action -SelectedConfig $(if ($VlessUrl) { $VlessUrl } else { $ConfigPath }) -SelectedChannel $chan
+        if (($Action -in @("update", "update-script")) -and $script:PendingConfigSchemaUpgrade -and (Test-Path $TargetConfig)) {
+            Invoke-ConfigSyntaxUpgrade -SkipPrompt
+        }
     } else {
         $null = Sync-LocalScriptToInstallDir
 
@@ -2484,12 +2626,13 @@ try {
                 } else {
                     Write-Host "  [8] Refresh Config / Subscription from Saved URL (none)" -ForegroundColor DarkGray
                 }
-                Write-Host "  [9] Manage Proxy Bypass ($($bypass.Domains.Count) domains, $($bypass.Apps.Count) apps)"
-                Write-Host " [10] Rollback Previous Config / Core / Script Backup"
-                Write-Host " [11] Test Proxy Connectivity & Exit IP"
-                Write-Host " [12] Show Status & Details"
-                Write-Host " [13] View Logs (Recent / Errors / Live Tail)"
-                Write-Host " [14] Uninstall & Clean Up"
+                Write-Host "  [9] Upgrade config.json Syntax to Latest Schema (v$ConfigSchemaVersion)"
+                Write-Host " [10] Manage Proxy Bypass ($($bypass.Domains.Count) domains, $($bypass.Apps.Count) apps)"
+                Write-Host " [11] Rollback Previous Config / Core / Script Backup"
+                Write-Host " [12] Test Proxy Connectivity & Exit IP"
+                Write-Host " [13] Show Status & Details"
+                Write-Host " [14] View Logs (Recent / Errors / Live Tail)"
+                Write-Host " [15] Uninstall & Clean Up"
                 Write-Host "  [0] Exit"
                 Write-Host "==========================================================" -ForegroundColor Cyan
 
@@ -2510,7 +2653,7 @@ try {
                             "3" { Invoke-Action -SelectedAction "update-core"   -SelectedConfig "" }
                             default { Invoke-Action -SelectedAction "update"    -SelectedConfig "" }
                         }
-                        if ($reloaded) { Restart-ManagerScript; return }
+                        if ($reloaded) { Restart-ManagerScript -TriggerConfigUpgradePrompt:$script:PendingConfigSchemaUpgrade; return }
                     }
                     "4" { Switch-ChannelAndUpdate }
                     "5" { $null = Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
@@ -2522,12 +2665,13 @@ try {
                     }
                     "7"  { $null = Invoke-Action -SelectedAction "edit" -SelectedConfig "" }
                     "8"  { Invoke-ConfigRefresh }
-                    "9"  { Manage-BypassInteractive }
-                    "10" { if ((Invoke-RollbackInteractive) -eq "script-reloaded") { Restart-ManagerScript; return } }
-                    "11" { Test-ProxyConnectivity }
-                    "12" { $null = Invoke-Action -SelectedAction "status" -SelectedConfig "" }
-                    "13" { Show-LogView }
-                    "14" { if ((Read-Host "Type YES to completely remove sing-box") -eq "YES") { $null = Invoke-Action -SelectedAction "uninstall" -SelectedConfig "" } }
+                    "9"  { Invoke-ConfigSyntaxUpgrade }
+                    "10" { Manage-BypassInteractive }
+                    "11" { if ((Invoke-RollbackInteractive) -eq "script-reloaded") { Restart-ManagerScript; return } }
+                    "12" { Test-ProxyConnectivity }
+                    "13" { $null = Invoke-Action -SelectedAction "status" -SelectedConfig "" }
+                    "14" { Show-LogView }
+                    "15" { if ((Read-Host "Type YES to completely remove sing-box") -eq "YES") { $null = Invoke-Action -SelectedAction "uninstall" -SelectedConfig "" } }
                     "0"  { return }
                     default { Write-Warn "Invalid selection." }
                 }
