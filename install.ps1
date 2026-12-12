@@ -64,7 +64,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.4.8"
+$ScriptVersion       = "2.4.9"
 $ConfigSchemaVersion = 2
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -386,6 +386,17 @@ function Normalize-BypassDomainEntry([string]$RawEntry) {
     $s = $RawEntry.Trim().Trim('"').Trim("'")
     if (-not $s) { return $null }
 
+    if ($s -match '(?i)^keyword:(.+)$') {
+        $kw = $Matches[1].Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($kw)) { return $null }
+        return "keyword:$kw"
+    }
+    if ($s -match '(?i)^regexp:(.+)$') {
+        $rx = $Matches[1].Trim()
+        if ([string]::IsNullOrWhiteSpace($rx)) { return $null }
+        return "regexp:$rx"
+    }
+
     $isExact = $false
     if ($s -match '(?i)^full:(.+)$') {
         $isExact = $true
@@ -481,10 +492,12 @@ function Remove-BypassEntries([string[]]$DomainsToRemove = @(), [string[]]$AppsT
     foreach ($d in (Split-BypassInputs $DomainsToRemove)) {
         $norm = Normalize-BypassDomainEntry $d
         if ($norm) {
-            $bare = ($norm -replace '^full:', '').ToLowerInvariant()
+            $bare = ($norm -replace '^(full|keyword|regexp):', '').ToLowerInvariant()
             $remDomSet[$norm.ToLowerInvariant()] = $true
             $remDomSet[$bare] = $true
             $remDomSet["full:$bare"] = $true
+            $remDomSet["keyword:$bare"] = $true
+            $remDomSet["regexp:$bare"] = $true
         }
     }
     $remAppSet = @{}
@@ -500,9 +513,12 @@ function Remove-BypassEntries([string[]]$DomainsToRemove = @(), [string[]]$AppsT
 }
 
 function Build-BypassRuleLists($BypassCfg) {
-    $exactDomains = @(); $suffixDomains = @(); $procNames = @(); $procPaths = @(); $procPathRegexes = @()
+    $exactDomains = @(); $suffixDomains = @(); $keywordDomains = @(); $regexDomains = @(); $procNames = @(); $procPaths = @(); $procPathRegexes = @()
     foreach ($d in $BypassCfg.Domains) {
-        if ($d -match '^full:(.+)$') { $exactDomains += $Matches[1] } else { $suffixDomains += $d }
+        if ($d -match '^full:(.+)$') { $exactDomains += $Matches[1] }
+        elseif ($d -match '^keyword:(.+)$') { $keywordDomains += $Matches[1] }
+        elseif ($d -match '^regexp:(.+)$') { $regexDomains += $Matches[1] }
+        else { $suffixDomains += $d }
     }
     foreach ($a in $BypassCfg.Apps) {
         if ($a -match '[\\]$') {
@@ -517,10 +533,12 @@ function Build-BypassRuleLists($BypassCfg) {
     return [pscustomobject]@{
         ExactDomains    = @($exactDomains)
         SuffixDomains   = @($suffixDomains)
+        KeywordDomains  = @($keywordDomains)
+        RegexDomains    = @($regexDomains)
         ProcNames       = @($procNames)
         ProcPaths       = @($procPaths)
         ProcPathRegexes = @($procPathRegexes)
-        HasDomains      = ($exactDomains.Count -gt 0 -or $suffixDomains.Count -gt 0)
+        HasDomains      = ($exactDomains.Count -gt 0 -or $suffixDomains.Count -gt 0 -or $keywordDomains.Count -gt 0 -or $regexDomains.Count -gt 0)
         HasApps         = ($procNames.Count -gt 0 -or $procPaths.Count -gt 0 -or $procPathRegexes.Count -gt 0)
     }
 }
@@ -539,6 +557,8 @@ function New-BypassRuleEntries($Lists, [string]$ActionKey, [string]$ActionTarget
     }
     & $addSingleMatcherRule "domain"             $Lists.ExactDomains
     & $addSingleMatcherRule "domain_suffix"      $Lists.SuffixDomains
+    & $addSingleMatcherRule "domain_keyword"     $Lists.KeywordDomains
+    & $addSingleMatcherRule "domain_regex"       $Lists.RegexDomains
     & $addSingleMatcherRule "process_name"       $Lists.ProcNames
     & $addSingleMatcherRule "process_path"       $Lists.ProcPaths
     & $addSingleMatcherRule "process_path_regex" $Lists.ProcPathRegexes
@@ -552,6 +572,8 @@ function Remove-ManagedBypassItemsFromRule {
         [string]$ActionTarget,
         [hashtable]$KnownExactSet,
         [hashtable]$KnownSuffixSet,
+        [hashtable]$KnownKeywordSet,
+        [hashtable]$KnownRegexSet,
         [hashtable]$KnownProcNameSet,
         [hashtable]$KnownProcPathSet,
         [hashtable]$KnownProcRegexSet
@@ -561,13 +583,15 @@ function Remove-ManagedBypassItemsFromRule {
     if ($props -contains "_managed_by") { return $null }
     if (($props -notcontains $ActionKey) -or ("$($Rule.$ActionKey)" -ne $ActionTarget)) { return $Rule }
 
-    $allowedKeys = @($ActionKey, "action", "domain", "domain_suffix", "process_name", "process_path", "process_path_regex")
+    $allowedKeys = @($ActionKey, "action", "domain", "domain_suffix", "domain_keyword", "domain_regex", "process_name", "process_path", "process_path_regex")
     foreach ($p in $props) { if ($allowedKeys -notcontains $p) { return $Rule } }
     if (($props -contains "action") -and ("$($Rule.action)" -ne "route")) { return $Rule }
 
     $matcherSets = @{
         domain             = $KnownExactSet
         domain_suffix      = $KnownSuffixSet
+        domain_keyword     = $KnownKeywordSet
+        domain_regex       = $KnownRegexSet
         process_name       = $KnownProcNameSet
         process_path       = $KnownProcPathSet
         process_path_regex = $KnownProcRegexSet
@@ -581,7 +605,7 @@ function Remove-ManagedBypassItemsFromRule {
     $cloned[$ActionKey] = $ActionTarget
     $remaining = 0
 
-    foreach ($mk in @("domain", "domain_suffix", "process_name", "process_path", "process_path_regex")) {
+    foreach ($mk in @("domain", "domain_suffix", "domain_keyword", "domain_regex", "process_name", "process_path", "process_path_regex")) {
         if ($props -contains $mk) {
             $set = $matcherSets[$mk]
             $kept = @($Rule.$mk | Where-Object { -not $set.ContainsKey("$_".ToLowerInvariant()) })
@@ -601,12 +625,14 @@ function Merge-BypassRulesIntoConfigObject {
     $bypass = Get-BypassConfig
     $lists  = Build-BypassRuleLists $bypass
 
-    $knownExactSet = @{}; $knownSuffixSet = @{}; $knownProcNameSet = @{}; $knownProcPathSet = @{}; $knownProcRegexSet = @{}
+    $knownExactSet = @{}; $knownSuffixSet = @{}; $knownKeywordSet = @{}; $knownRegexSet = @{}; $knownProcNameSet = @{}; $knownProcPathSet = @{}; $knownProcRegexSet = @{}
     foreach ($cfgToIndex in @($PreviousBypass, $bypass)) {
         if ($null -eq $cfgToIndex) { continue }
         $idx = Build-BypassRuleLists $cfgToIndex
         foreach ($x in $idx.ExactDomains)    { $knownExactSet[$x.ToLowerInvariant()]     = $true }
         foreach ($x in $idx.SuffixDomains)   { $knownSuffixSet[$x.ToLowerInvariant()]    = $true }
+        foreach ($x in $idx.KeywordDomains)  { $knownKeywordSet[$x.ToLowerInvariant()]   = $true }
+        foreach ($x in $idx.RegexDomains)    { $knownRegexSet[$x.ToLowerInvariant()]     = $true }
         foreach ($x in $idx.ProcNames)       { $knownProcNameSet[$x.ToLowerInvariant()]  = $true }
         foreach ($x in $idx.ProcPaths)       { $knownProcPathSet[$x.ToLowerInvariant()]  = $true }
         foreach ($x in $idx.ProcPathRegexes) { $knownProcRegexSet[$x.ToLowerInvariant()] = $true }
@@ -631,13 +657,21 @@ function Merge-BypassRulesIntoConfigObject {
         if (-not $EnableIpv6) {
             $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "strategy" -Value "ipv4_only" -Force
         }
-        if ($dnsProps -notcontains "client_subnet") {
-            $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "client_subnet" -Value "0.0.0.0/0" -Force
+        if (($DirectDns -eq "local") -and ($dnsProps -contains "client_subnet")) {
+            $CfgObj.dns.PSObject.Properties.Remove("client_subnet")
         }
 
         $directDnsTag = "direct_dns"
         if ($CfgObj.dns.servers) {
+            $rewrittenServers = @()
             foreach ($srv in $CfgObj.dns.servers) {
+                if (($DirectDns -eq "local") -and ("$($srv.tag)" -eq "direct_dns_backup")) {
+                    continue
+                }
+                if (($DirectDns -eq "local") -and ("$($srv.tag)" -eq "direct_dns") -and ("$($srv.type)" -ne "local")) {
+                    $rewrittenServers += [pscustomobject]([ordered]@{ type = "local"; tag = "direct_dns" })
+                    continue
+                }
                 $sProps = @($srv.PSObject.Properties.Name)
                 if (($sProps -contains "detour") -and ("$($srv.detour)" -eq $directOutTag)) {
                     $srv.PSObject.Properties.Remove("detour")
@@ -656,14 +690,14 @@ function Merge-BypassRulesIntoConfigObject {
                         utls        = [ordered]@{ enabled = $true; fingerprint = "chrome" }
                     })) -Force
                 }
+                $rewrittenServers += $srv
             }
+            $CfgObj.dns.servers = $rewrittenServers
+
             if (-not ($CfgObj.dns.servers | Where-Object { $_.tag -eq "direct_dns" })) {
-                $fallbackSrv = $CfgObj.dns.servers | Where-Object { $_.tag -in @("direct", "local", "bootstrap_dns", "dns-direct", "dns_direct") } | Select-Object -First 1
-                if (-not $fallbackSrv) {
-                    $fallbackSrv = $CfgObj.dns.servers | Where-Object { (-not $_.detour) -or ("$($_.detour)" -eq $directOutTag) } | Select-Object -First 1
-                }
-                if ($fallbackSrv) {
-                    $directDnsTag = $fallbackSrv.tag
+                $localSrv = $CfgObj.dns.servers | Where-Object { $_.type -eq "local" } | Select-Object -First 1
+                if ($localSrv -and ($DirectDns -eq "local")) {
+                    $directDnsTag = $localSrv.tag
                 } else {
                     $CfgObj.dns.servers = @($CfgObj.dns.servers) + @([pscustomobject]([ordered]@{ type = "local"; tag = "direct_dns" }))
                     $directDnsTag = "direct_dns"
@@ -677,10 +711,11 @@ function Merge-BypassRulesIntoConfigObject {
         if ($CfgObj.dns.rules) {
             foreach ($r in $CfgObj.dns.rules) {
                 $cleaned = Remove-ManagedBypassItemsFromRule -Rule $r -ActionKey "server" -ActionTarget $directDnsTag `
-                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet -KnownProcRegexSet $knownProcRegexSet
+                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownKeywordSet $knownKeywordSet -KnownRegexSet $knownRegexSet `
+                    -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet -KnownProcRegexSet $knownProcRegexSet
                 if ($null -ne $cleaned) {
                     $cProps = @($cleaned.PSObject.Properties.Name)
-                    if (($cProps -contains "query_type") -and ($cleaned.query_type -contains "HTTPS")) {
+                    if (($cProps -contains "query_type") -and ((@($cleaned.query_type) -contains "HTTPS") -or (@($cleaned.query_type) -contains 65))) {
                         if (($cProps -contains "action") -and ("$($cleaned.action)" -eq "reject")) {
                             continue
                         }
@@ -695,7 +730,7 @@ function Merge-BypassRulesIntoConfigObject {
 
         $prefixDnsRules = @()
         if (-not $hasSvcbNoError -and ($lists.HasDomains -or $lists.HasApps)) {
-            $prefixDnsRules += [pscustomobject]([ordered]@{ query_type = @("SVCB", "HTTPS"); action = "predefined"; rcode = "NOERROR" })
+            $prefixDnsRules += [pscustomobject]([ordered]@{ action = "predefined"; rcode = "NOERROR"; query_type = @(64, 65) })
         }
         $newDnsRules = New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget $directDnsTag -IncludeRouteAction
         $CfgObj.dns | Add-Member -MemberType NoteProperty -Name "rules" -Value @($prefixDnsRules + $newDnsRules + $existingDnsRules) -Force
@@ -724,7 +759,8 @@ function Merge-BypassRulesIntoConfigObject {
         if ($CfgObj.route.rules) {
             foreach ($r in $CfgObj.route.rules) {
                 $cleaned = Remove-ManagedBypassItemsFromRule -Rule $r -ActionKey "outbound" -ActionTarget $directOutTag `
-                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet -KnownProcRegexSet $knownProcRegexSet
+                    -KnownExactSet $knownExactSet -KnownSuffixSet $knownSuffixSet -KnownKeywordSet $knownKeywordSet -KnownRegexSet $knownRegexSet `
+                    -KnownProcNameSet $knownProcNameSet -KnownProcPathSet $knownProcPathSet -KnownProcRegexSet $knownProcRegexSet
                 if ($null -ne $cleaned) { $existingRouteRules += $cleaned }
             }
         }
@@ -752,7 +788,7 @@ function Merge-BypassRulesIntoConfigObject {
                 $r = $existingRouteRules[$idx]
                 $rProps = @($r.PSObject.Properties.Name)
                 $rAction = if ($rProps -contains "action") { "$($r.action)" } else { "" }
-                if ($rAction -eq "reject" -or ($rProps -contains "ip_version")) { break }
+                if (($rProps -contains "outbound") -and ("$($r.outbound)" -eq "proxy")) { break }
                 if ($rAction -in @("sniff", "hijack-dns") -or (($rProps -contains "ip_is_private") -and ($r.ip_is_private -eq $true))) {
                     $insertAfterIdx = $idx
                 }
@@ -764,8 +800,8 @@ function Merge-BypassRulesIntoConfigObject {
                     if ($idx -eq $insertAfterIdx) { $rebuiltRouteRules += $managedRouteRules }
                 }
             } else {
-                $rebuiltRouteRules += $managedRouteRules
                 $rebuiltRouteRules += $existingRouteRules
+                $rebuiltRouteRules += $managedRouteRules
             }
         } else {
             $rebuiltRouteRules = $existingRouteRules
@@ -951,7 +987,7 @@ function Show-BypassSummary {
     } else {
         Write-Host "  Domains ($($bypass.Domains.Count))  :" -ForegroundColor White
         foreach ($d in $bypass.Domains) {
-            $matchType = if ($d.StartsWith("full:")) { "exact" } else { "suffix" }
+            $matchType = if ($d.StartsWith("full:")) { "exact" } elseif ($d.StartsWith("keyword:")) { "keyword" } elseif ($d.StartsWith("regexp:")) { "regex" } else { "suffix" }
             Write-Host "    - $d  [$matchType]" -ForegroundColor Green
         }
     }
@@ -995,7 +1031,7 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
         if ($cfg.route -and $cfg.route.rules) {
             foreach ($r in $cfg.route.rules) {
                 if ($r.action -eq "sniff") { $hasSniffRule = $true }
-                if ($r.outbound -eq "direct" -and ($r.domain -or $r.domain_suffix)) { $directRuleCount++ }
+                if ($r.outbound -eq "direct" -and ($r.domain -or $r.domain_suffix -or $r.domain_keyword -or $r.domain_regex)) { $directRuleCount++ }
                 if ($r.action -eq "reject" -and $r.port -and ($r.port -contains 853)) { $blocksExternalDns = $true }
             }
         }
@@ -1013,7 +1049,7 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
         }
         if ($cfg.dns -and $cfg.dns.rules) {
             foreach ($dr in $cfg.dns.rules) {
-                if ($dr.query_type -and ($dr.query_type -contains "HTTPS")) {
+                if ($dr.query_type -and ((@($dr.query_type) -contains "HTTPS") -or (@($dr.query_type) -contains 65))) {
                     $svcbHttpsMode = if ($dr.action -eq "predefined" -and $dr.rcode -eq "NOERROR") { "NOERROR" } else { "$($dr.action)" }
                     break
                 }
@@ -1029,7 +1065,7 @@ function Test-BypassDomainDiagnostic([string[]]$CandidateDomains = @()) {
 
     Clear-WindowsDnsCacheQuietly
     foreach ($rawDom in $targets) {
-        $probeHost = $rawDom -replace '^full:', ''
+        if ($rawDom -match '^(keyword|regexp):') { Write-Info "Skipping live DNS/HTTPS probe for pattern rule: $rawDom"; continue }; $probeHost = $rawDom -replace '^full:', ''
         Write-Host ""
         Write-Info "Testing host: $probeHost"
         try {
@@ -1446,7 +1482,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
 
     $ncsiDomains = @("dns.msftncsi.com", "www.msftconnecttest.com")
     $dnsRules = @(
-        [ordered]@{ query_type = @("SVCB", "HTTPS"); action = "predefined"; rcode = "NOERROR" },
+        [ordered]@{ action = "predefined"; rcode = "NOERROR"; query_type = @(64, 65) },
         [ordered]@{ action = "route"; domain = $ncsiDomains; server = "direct_dns" }
     )
     if ($proxyDomains.Count -gt 0) {
@@ -1507,8 +1543,7 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         }
         "local" {
             @(
-                [ordered]@{ type = "local"; tag = "direct_dns" },
-                (New-DoHServer -Tag "direct_dns_backup" -ServerIp "1.1.1.1" -Sni "cloudflare-dns.com")
+                [ordered]@{ type = "local"; tag = "direct_dns" }
             )
         }
         default {
@@ -1547,7 +1582,6 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
             rules           = $dnsRules
             final           = "remote_dns"
             strategy        = $dnsStrategy
-            client_subnet   = "0.0.0.0/0"
             cache_capacity  = 4096
             optimistic      = $true
             reverse_mapping = $true
