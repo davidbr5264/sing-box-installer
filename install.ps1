@@ -61,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.5.4"
+$ScriptVersion       = "2.5.5"
 $ConfigSchemaVersion = 2
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -1470,52 +1470,64 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     $lists = Build-BypassRuleLists (Get-BypassConfig)
 
     $ncsiDomains = @("dns.msftncsi.com", "www.msftconnecttest.com")
-    $dnsRules = @(
-        [ordered]@{ action = "predefined"; rcode = "NOERROR"; query_type = @(64, 65) },
-        [ordered]@{ action = "route"; domain = $ncsiDomains; server = "direct_dns" }
-    )
+    $dnsRuleList = New-Object System.Collections.Generic.List[object]
+    $dnsRuleList.Add([ordered]@{ action = "predefined"; rcode = "NOERROR"; query_type = @(64, 65) })
+    $dnsRuleList.Add([ordered]@{ action = "route"; domain = $ncsiDomains; server = "direct_dns" })
     if ($proxyDomains.Count -gt 0) {
-        $dnsRules += [ordered]@{ action = "route"; domain = @($proxyDomains); server = "direct_dns" }
+        $dnsRuleList.Add([ordered]@{ action = "route"; domain = @($proxyDomains); server = "direct_dns" })
     }
-    $dnsRules += (New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget "direct_dns" -IncludeRouteAction)
+    $bypassDnsEntries = New-BypassRuleEntries -Lists $lists -ActionKey "server" -ActionTarget "direct_dns" -IncludeRouteAction
+    foreach ($entry in @($bypassDnsEntries)) {
+        if ($entry -is [System.Array]) {
+            foreach ($sub in $entry) { if ($null -ne $sub) { $dnsRuleList.Add($sub) } }
+        } elseif ($null -ne $entry) {
+            $dnsRuleList.Add($entry)
+        }
+    }
+    $dnsRules = $dnsRuleList.ToArray()
 
-    $routeRules = @(
-        [ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" },
-        [ordered]@{ port = @(53); action = "hijack-dns"; process_name = @("sing-box.exe") },
-        [ordered]@{ outbound = "direct"; process_name = @("sing-box.exe") },
-        [ordered]@{ action = "sniff"; timeout = "300ms" },
-        [ordered]@{
-            type   = "logical"
-            mode   = "or"
-            rules  = @([ordered]@{ port = @(53) }, [ordered]@{ protocol = @("dns") })
-            action = "hijack-dns"
-        }
-    )
+    $routeRuleList = New-Object System.Collections.Generic.List[object]
+    $routeRuleList.Add([ordered]@{ ip_cidr = @("172.18.0.1/32", "fdfe:dcba:9876::1/128"); action = "reject"; method = "drop" })
+    $routeRuleList.Add([ordered]@{ port = @(53); action = "hijack-dns"; process_name = @("sing-box.exe") })
+    $routeRuleList.Add([ordered]@{ outbound = "direct"; process_name = @("sing-box.exe") })
+    $routeRuleList.Add([ordered]@{ action = "sniff"; timeout = "300ms" })
+    $routeRuleList.Add([ordered]@{
+        type   = "logical"
+        mode   = "or"
+        rules  = @([ordered]@{ port = @(53) }, [ordered]@{ protocol = @("dns") })
+        action = "hijack-dns"
+    })
     if ($proxyIpCidrs.Count -gt 0) {
-        $routeRules += [ordered]@{ outbound = "direct"; ip_cidr = @($proxyIpCidrs) }
+        $routeRuleList.Add([ordered]@{ outbound = "direct"; ip_cidr = @($proxyIpCidrs) })
     }
-    $routeRules += [ordered]@{ outbound = "direct"; ip_is_private = $true }
-    $routeRules += (New-BypassRuleEntries -Lists $lists -ActionKey "outbound" -ActionTarget "direct")
-    $routeRules += @(
-        [ordered]@{ network = @("udp"); port = @(135, 137, 138, 139, 443, 5353); action = "reject" },
-        [ordered]@{ ip_cidr = @("224.0.0.0/3", "ff00::/8"); action = "reject" },
-        [ordered]@{ port = @(853); action = "reject" },
-        [ordered]@{
-            ip_cidr = @(
-                "1.1.1.1/32", "1.0.0.1/32",
-                "8.8.8.8/32", "8.8.4.4/32",
-                "9.9.9.9/32", "149.112.112.112/32",
-                "2606:4700:4700::1111/128", "2606:4700:4700::1001/128",
-                "2001:4860:4860::8888/128", "2001:4860:4860::8844/128",
-                "2620:fe::fe/128", "2620:fe::9/128"
-            )
-            port   = @(53, 853)
-            action = "reject"
+    $routeRuleList.Add([ordered]@{ outbound = "direct"; ip_is_private = $true })
+    $bypassRouteEntries = New-BypassRuleEntries -Lists $lists -ActionKey "outbound" -ActionTarget "direct"
+    foreach ($entry in @($bypassRouteEntries)) {
+        if ($entry -is [System.Array]) {
+            foreach ($sub in $entry) { if ($null -ne $sub) { $routeRuleList.Add($sub) } }
+        } elseif ($null -ne $entry) {
+            $routeRuleList.Add($entry)
         }
-    )
-    if (-not $EnableIpv6) {
-        $routeRules += [ordered]@{ ip_version = 6; action = "reject" }
     }
+    $routeRuleList.Add([ordered]@{ network = @("udp"); port = @(135, 137, 138, 139, 443, 5353); action = "reject" })
+    $routeRuleList.Add([ordered]@{ ip_cidr = @("224.0.0.0/3", "ff00::/8"); action = "reject" })
+    $routeRuleList.Add([ordered]@{ port = @(853); action = "reject" })
+    $routeRuleList.Add([ordered]@{
+        ip_cidr = @(
+            "1.1.1.1/32", "1.0.0.1/32",
+            "8.8.8.8/32", "8.8.4.4/32",
+            "9.9.9.9/32", "149.112.112.112/32",
+            "2606:4700:4700::1111/128", "2606:4700:4700::1001/128",
+            "2001:4860:4860::8888/128", "2001:4860:4860::8844/128",
+            "2620:fe::fe/128", "2620:fe::9/128"
+        )
+        port   = @(53, 853)
+        action = "reject"
+    })
+    if (-not $EnableIpv6) {
+        $routeRuleList.Add([ordered]@{ ip_version = 6; action = "reject" })
+    }
+    $routeRules = $routeRuleList.ToArray()
 
     $directDnsServers = switch ($DirectDns) {
         "quad9" {
@@ -1563,28 +1575,6 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     if (-not (Test-SingBoxVersionAtLeast -Major 1 -Minor 15)) {
         $tunInbound["stack"] = "mixed"
     }
-
-    $flatDnsRules = New-Object System.Collections.Generic.List[object]
-    foreach ($item in @($dnsRules)) {
-        if ($null -eq $item) { continue }
-        if ($item -is [System.Collections.IEnumerable] -and -not ($item -is [System.Collections.IDictionary]) -and -not ($item -is [string])) {
-            foreach ($sub in $item) { if ($null -ne $sub) { $flatDnsRules.Add($sub) } }
-        } else {
-            $flatDnsRules.Add($item)
-        }
-    }
-    $dnsRules = @($flatDnsRules)
-
-    $flatRouteRules = New-Object System.Collections.Generic.List[object]
-    foreach ($item in @($routeRules)) {
-        if ($null -eq $item) { continue }
-        if ($item -is [System.Collections.IEnumerable] -and -not ($item -is [System.Collections.IDictionary]) -and -not ($item -is [string])) {
-            foreach ($sub in $item) { if ($null -ne $sub) { $flatRouteRules.Add($sub) } }
-        } else {
-            $flatRouteRules.Add($item)
-        }
-    }
-    $routeRules = @($flatRouteRules)
 
     $configObj = [ordered]@{
         log = [ordered]@{ level = "warn"; timestamp = $true }
