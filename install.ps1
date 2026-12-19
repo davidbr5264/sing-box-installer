@@ -61,13 +61,14 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.6.0"
+$ScriptVersion       = "2.7.0"
 $ConfigSchemaVersion = 3
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
 $DefaultScriptUrl   = "https://raw.githubusercontent.com/davidbr5264/sing-box-installer/main/install.ps1"
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference    = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 function Reset-DeadDefaultWebProxy {
@@ -153,6 +154,8 @@ $LogDir           = Join-Path $InstallDir "logs"
 $LogFile          = Join-Path $LogDir "sing-box.log"
 $ExePath          = Join-Path $InstallDir "sing-box.exe"
 $BackupExe        = Join-Path $InstallDir "sing-box.exe.bak"
+$CronetDll        = Join-Path $InstallDir "libcronet.dll"
+$BackupCronetDll  = Join-Path $InstallDir "libcronet.dll.bak"
 $LegacyNssmExe    = Join-Path $InstallDir "nssm.exe"
 $TargetConfig     = Join-Path $InstallDir "config.json"
 $BackupConfig     = Join-Path $InstallDir "config.json.bak"
@@ -252,10 +255,12 @@ function Invoke-SafeRestMethod {
 }
 
 function Get-CpuArch {
-    switch ($env:PROCESSOR_ARCHITECTURE) {
+    # A 32-bit PowerShell host on 64-bit Windows reports x86 here; PROCESSOR_ARCHITEW6432 holds the real value.
+    $nativeArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    switch ($nativeArch) {
         "AMD64" { return "amd64" }
         "ARM64" { return "arm64" }
-        default { throw "Unsupported CPU architecture: $env:PROCESSOR_ARCHITECTURE" }
+        default { throw "Unsupported CPU architecture: $nativeArch" }
     }
 }
 
@@ -1931,28 +1936,120 @@ if ($AllowInsecureTls)                      { $reloadArgs += "-AllowInsecureTls"
     & powershell.exe @reloadArgs
 }
 
-function Get-SingBoxRelease([string]$Channel = "stable", [string]$Arch = (Get-CpuArch)) {
-    $apiUrl = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-    $rel = Invoke-SafeRestMethod -Uri $apiUrl
-    if (-not $rel -or -not $rel.tag_name) {
-        throw "Failed to fetch latest stable sing-box release from GitHub."
+function Get-SingBoxReleaseFromWebPage {
+    # Fallback for when api.github.com refuses us (60 req/h per IP, easily exhausted on a shared proxy exit IP).
+    # github.com pages are not subject to that limit. /releases/latest lists the newest stable tag, and
+    # /releases/expanded_assets/<tag> lists the assets together with their SHA-256 digests.
+    $ua = @{ "User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) sing-box-installer" }
+    $page = Invoke-SafeWebRequest -Uri "https://github.com/SagerNet/sing-box/releases/latest" -Headers $ua -TimeoutSec 20
+    $html = if ($page -is [string]) { $page } else { "$($page.Content)" }
+
+    $tag = $null
+    if ($html -match 'expanded_assets/(v[0-9][0-9A-Za-z.\-]*)') { $tag = $Matches[1] }
+    elseif ($html -match 'releases/tag/(v[0-9][0-9A-Za-z.\-]*)') { $tag = $Matches[1] }
+    if (-not $tag) { throw "Could not determine the latest release tag from github.com." }
+
+    $assetPage = Invoke-SafeWebRequest -Uri "https://github.com/SagerNet/sing-box/releases/expanded_assets/$tag" -Headers $ua -TimeoutSec 20
+    $assetHtml = if ($assetPage -is [string]) { $assetPage } else { "$($assetPage.Content)" }
+
+    $assets = @()
+    foreach ($chunk in ($assetHtml -split '<li ')) {
+        if ($chunk -match 'href="(/SagerNet/sing-box/releases/download/[^"]+/([^"/]+))"') {
+            $href = $Matches[1]; $name = $Matches[2]
+            $digest = ""
+            if ($chunk -match '(?i)sha256:([0-9a-f]{64})') { $digest = "sha256:" + $Matches[1] }
+            $assets += [pscustomobject]@{ name = $name; browser_download_url = "https://github.com$href"; digest = $digest }
+        }
     }
-    return $rel
+    if ($assets.Count -eq 0) { throw "No release assets found on the github.com release page for $tag." }
+    return [pscustomobject]@{ tag_name = $tag; assets = $assets }
 }
 
-function Verify-ReleaseSha256([object]$Release, [string]$AssetName, [string]$LocalZipPath) {
-    $shaAsset = $Release.assets | Where-Object { $_.name -match "\.sha256sum$" } | Select-Object -First 1
-    if (-not $shaAsset) { Write-Warn "Release $($Release.tag_name) has no .sha256sum file; skipping hash check."; return }
+function Get-SingBoxRelease([string]$Channel = "stable", [string]$Arch = (Get-CpuArch)) {
+    $apiError = ""
+    try {
+        $rel = Invoke-SafeRestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+        if ($rel -and $rel.tag_name) { return $rel }
+        $apiError = "unexpected API payload"
+    } catch {
+        $apiError = "$_"
+    }
+    Write-Warn "GitHub API unavailable ($apiError); falling back to the github.com release page..."
+    try {
+        return (Get-SingBoxReleaseFromWebPage)
+    } catch {
+        throw "Failed to fetch latest stable sing-box release (API: $apiError | web fallback: $_)"
+    }
+}
 
-    $shaFile = Join-Path $TempDir $shaAsset.name
-    $null = Invoke-SafeWebRequest -Uri $shaAsset.browser_download_url -OutFile $shaFile -TimeoutSec 20
-    $matchLine = Get-Content $shaFile | Where-Object { $_ -match "\b$([regex]::Escape($AssetName))\s*$" } | Select-Object -First 1
-    if (-not $matchLine) { throw "Could not find SHA256 entry for $AssetName in $($shaAsset.name)." }
+# Compares two sing-box version strings. Returns -1, 0 or 1, or $null when either side is not parseable.
+# A pre-release (1.15.0-beta.1) sorts below its final release (1.15.0).
+function Compare-SingBoxVersion([string]$A, [string]$B) {
+    $parse = {
+        param([string]$v)
+        if ($v.Trim() -match '^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$') {
+            return [pscustomobject]@{ Core = [version]("{0}.{1}.{2}" -f $Matches[1], $Matches[2], $Matches[3]); Pre = "$($Matches[4])" }
+        }
+        return $null
+    }
+    $pa = & $parse $A
+    $pb = & $parse $B
+    if (($null -eq $pa) -or ($null -eq $pb)) { return $null }
+    $c = $pa.Core.CompareTo($pb.Core)
+    if ($c -ne 0) { return [Math]::Sign($c) }
+    if ($pa.Pre -eq $pb.Pre) { return 0 }
+    if (-not $pa.Pre) { return 1 }
+    if (-not $pb.Pre) { return -1 }
+    return [Math]::Sign([string]::CompareOrdinal($pa.Pre, $pb.Pre))
+}
 
-    $expectedHash = ($matchLine.Trim() -split "\s+")[0].ToUpperInvariant()
+# Extracts only sing-box.exe and libcronet.dll (flat) instead of the whole archive.
+# Faster than Expand-Archive on Windows PowerShell 5.1, and only the leaf name is used (no path traversal).
+function Expand-SingBoxArchive([string]$ZipPath, [string]$DestDir) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            if ($entry.Name -in @("sing-box.exe", "libcronet.dll")) {
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $DestDir $entry.Name), $true)
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+# Verifies the downloaded archive. Current sing-box releases ship NO .sha256sum file; GitHub publishes a
+# per-asset "digest" ("sha256:<hex>") through the API and the release page instead, so that is checked first.
+function Verify-ReleaseSha256([object]$Release, [object]$Asset, [string]$LocalZipPath) {
+    $assetName    = "$($Asset.name)"
     $actualHash   = (Get-FileHash -Path $LocalZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
-    if ($actualHash -ne $expectedHash) { throw "SHA256 mismatch for $AssetName! Expected $expectedHash, got $actualHash." }
-    Write-Ok "Verified SHA256 checksum for $AssetName."
+    $expectedHash = $null
+    $hashSource   = ""
+
+    $digest = if ($Asset.PSObject.Properties.Name -contains "digest") { "$($Asset.digest)" } else { "" }
+    if ($digest -match '(?i)^sha256:([0-9a-f]{64})$') {
+        $expectedHash = $Matches[1].ToUpperInvariant()
+        $hashSource   = "GitHub asset digest"
+    } else {
+        $shaAsset = $Release.assets | Where-Object { $_.name -match "\.sha256sum$" } | Select-Object -First 1
+        if ($shaAsset) {
+            $shaFile = Join-Path $TempDir $shaAsset.name
+            $null = Invoke-SafeWebRequest -Uri $shaAsset.browser_download_url -OutFile $shaFile -TimeoutSec 20
+            $matchLine = Get-Content $shaFile | Where-Object { $_ -match "\b$([regex]::Escape($assetName))\s*$" } | Select-Object -First 1
+            if (-not $matchLine) { throw "Could not find SHA256 entry for $assetName in $($shaAsset.name)." }
+            $expectedHash = ($matchLine.Trim() -split "\s+")[0].ToUpperInvariant()
+            $hashSource   = $shaAsset.name
+        }
+    }
+
+    if (-not $expectedHash) {
+        Write-Warn "Release $($Release.tag_name) publishes no SHA256 digest for $assetName; integrity could not be verified."
+        return
+    }
+    if ($actualHash -ne $expectedHash) { throw "SHA256 mismatch for $assetName! Expected $expectedHash, got $actualHash." }
+    Write-Ok "Verified SHA256 checksum for $assetName ($hashSource)."
 }
 
 function Install-SingBoxBinary {
@@ -1973,9 +2070,16 @@ function Install-SingBoxBinary {
     $latestVer  = $release.tag_name.TrimStart("v")
     $currentVer = Get-InstalledSingBoxVersion
 
-    if ($SkipIfLatest -and $currentVer -and ($currentVer -eq $latestVer) -and (Test-Path $ExePath)) {
-        Write-Ok "sing-box is already at the latest stable version (v$currentVer); keeping active connection untouched."
-        return $false
+    if ($SkipIfLatest -and $currentVer -and (Test-Path $ExePath)) {
+        $cmp = Compare-SingBoxVersion $currentVer $latestVer
+        if (($null -ne $cmp) -and ($cmp -ge 0)) {
+            if ($cmp -eq 0) {
+                Write-Ok "sing-box is already at the latest stable version (v$currentVer); keeping active connection untouched."
+            } else {
+                Write-Ok "Installed sing-box v$currentVer is newer than the latest stable release (v$latestVer); keeping it."
+            }
+            return $false
+        }
     }
 
     $asset = $release.assets | Where-Object { $_.name -match "windows-$arch\.zip$" } | Select-Object -First 1
@@ -1985,19 +2089,22 @@ function Install-SingBoxBinary {
     $stageDir = Join-Path $TempDir ("core-stage-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
-    $zipFile    = Join-Path $stageDir $asset.name
-    $extractDir = Join-Path $stageDir "extracted"
-    $wasRunning = ((Get-RunnerState) -eq "Running")
-    $hasBackup  = $false
+    $zipFile      = Join-Path $stageDir $asset.name
+    $extractDir   = Join-Path $stageDir "extracted"
+    $wasRunning   = ((Get-RunnerState) -eq "Running")
+    $hasBackup    = $false
+    $hasDllBackup = $false
 
     try {
         Write-Info "Downloading $($asset.name) ($($release.tag_name)) while active connection stays online..."
-        $null = Invoke-SafeWebRequest -Uri $asset.browser_download_url -OutFile $zipFile -TimeoutSec 60
-        Verify-ReleaseSha256 -Release $release -AssetName $asset.name -LocalZipPath $zipFile
+        $null = Invoke-SafeWebRequest -Uri $asset.browser_download_url -OutFile $zipFile -TimeoutSec 120
+        Verify-ReleaseSha256 -Release $release -Asset $asset -LocalZipPath $zipFile
 
-        Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force
+        Expand-SingBoxArchive -ZipPath $zipFile -DestDir $extractDir
         $extractedExe = Get-ChildItem -Path $extractDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
         if (-not $extractedExe) { throw "sing-box.exe not found inside archive." }
+        # NaiveProxy outbounds need libcronet.dll next to sing-box.exe (shipped in every Windows release since 1.13).
+        $extractedDll = Get-ChildItem -Path $extractDir -Filter "libcronet.dll" -Recurse | Select-Object -First 1
 
         if (Test-Path $TargetConfig) {
             Write-Info "Validating config.json against staged sing-box v$latestVer before cutover..."
@@ -2019,9 +2126,19 @@ function Install-SingBoxBinary {
             Move-Item -Path $ExePath -Destination $BackupExe -Force
             $hasBackup = $true
         }
-
         Copy-Item -Path $extractedExe.FullName -Destination $ExePath -Force
         Protect-SensitiveFile $ExePath
+
+        if ($extractedDll) {
+            # Renaming is allowed while the DLL is loaded by the running core; overwriting it in place is not.
+            if (Test-Path $CronetDll) {
+                if (Test-Path $BackupCronetDll) { Remove-Item -Path $BackupCronetDll -Force -ErrorAction SilentlyContinue }
+                Move-Item -Path $CronetDll -Destination $BackupCronetDll -Force
+                $hasDllBackup = $true
+            }
+            Copy-Item -Path $extractedDll.FullName -Destination $CronetDll -Force
+            Protect-SensitiveFile $CronetDll
+        }
 
         if ($wasRunning) {
             Write-Info "Swapping active core to v$latestVer (sub-second handover)..."
@@ -2034,10 +2151,11 @@ function Install-SingBoxBinary {
     }
     catch {
         Write-Warn "Core update to v$latestVer failed: $_"
-        if ($hasBackup -and (Test-Path $BackupExe)) {
+        if (($hasBackup -and (Test-Path $BackupExe)) -or ($hasDllBackup -and (Test-Path $BackupCronetDll))) {
             Write-Warn "Rolling back to previous sing-box.exe.bak..."
             Stop-RunnerCleanly
-            Move-Item -Path $BackupExe -Destination $ExePath -Force
+            if ($hasBackup -and (Test-Path $BackupExe)) { Move-Item -Path $BackupExe -Destination $ExePath -Force }
+            if ($hasDllBackup -and (Test-Path $BackupCronetDll)) { Move-Item -Path $BackupCronetDll -Destination $CronetDll -Force }
             if ($wasRunning) { Start-And-VerifyRunner }
         }
         throw
@@ -2523,6 +2641,12 @@ function Invoke-RollbackInteractive([string]$TargetMode = "") {
         if (Test-Path $ExePath) { Copy-Item $ExePath $swap -Force }
         Copy-Item -Path $BackupExe -Destination $ExePath -Force
         if (Test-Path $swap) { Move-Item $swap $BackupExe -Force }
+        if (Test-Path $BackupCronetDll) {
+            $dllSwap = Join-Path $TempDir "libcronet.swap.dll"
+            if (Test-Path $CronetDll) { Copy-Item $CronetDll $dllSwap -Force }
+            Copy-Item -Path $BackupCronetDll -Destination $CronetDll -Force
+            if (Test-Path $dllSwap) { Move-Item $dllSwap $BackupCronetDll -Force }
+        }
         Write-Ok "Swapped sing-box.exe with backup (now v$(Get-InstalledSingBoxVersion))."
     }
 
@@ -2583,7 +2707,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             $null = Sync-LocalScriptToInstallDir
 
         if ($PromptConfigUpgrade -and (Test-Path $TargetConfig)) {
-            $PromptConfigUpgrade = $false
+            $script:PromptConfigUpgrade = $false
             Write-Host ""
             Write-Warn "The updated manager script includes new config.json syntax rules (Schema v$ConfigSchemaVersion)."
             $ans = Read-Host "Upgrade existing config.json syntax now while preserving outbounds? [Y/n]"
