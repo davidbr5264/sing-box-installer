@@ -323,8 +323,14 @@ function Test-PowerShellSyntax([string]$FilePath) {
 function Get-SingBoxBinaryVersion([string]$BinaryPath) {
     if (-not (Test-Path $BinaryPath)) { return $null }
     try {
+        $item = Get-Item -LiteralPath $BinaryPath
+        $key  = "$BinaryPath|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
+        if ($script:VersionCache -and $script:VersionCache.Key -eq $key) { return $script:VersionCache.Version }
         $firstLine = (& $BinaryPath version 2>$null | Select-Object -First 1)
-        if ($firstLine -match "version\s+([^\s]+)") { return $Matches[1].TrimStart("v") }
+        if ($firstLine -match "version\s+([^\s]+)") {
+            $script:VersionCache = @{ Key = $key; Version = $Matches[1].TrimStart("v") }
+            return $script:VersionCache.Version
+        }
     } catch {}
     return $null
 }
