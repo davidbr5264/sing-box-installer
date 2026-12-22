@@ -2287,13 +2287,15 @@ function Remove-LegacyNssmIfPresent {
 function Register-SingBoxResumeTask {
     $exe  = $ExePath.Replace("'", "''")
     $name = $ServiceName.Replace("'", "''")
+    $log  = $LogFile.Replace("'", "''")
     $worker = @"
 `$p = @(Get-Process sing-box -ErrorAction SilentlyContinue | Where-Object { `$_.Path -eq '$exe' })
 if (-not `$p) { exit }   # not running (stopped by the user): leave it stopped
 if (((Get-Date) - `$p[0].StartTime).TotalSeconds -lt 60) { exit }   # ignore repeat wake events
 Stop-ScheduledTask -TaskName '$name'
 `$p | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 2
+`$p | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+if ((Test-Path '$log') -and (Get-Item '$log').Length -gt 10MB) { Move-Item '$log' '$log.old' -Force -ErrorAction SilentlyContinue }
 Start-ScheduledTask -TaskName '$name'
 "@
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
