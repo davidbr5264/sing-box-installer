@@ -2488,7 +2488,7 @@ function Start-And-VerifyRunner {
 
     Clear-OrphanedTunAdapters
     Rotate-LogIfNeeded
-    $logLinesBefore = if (Test-Path $LogFile) { @(Get-Content $LogFile -ErrorAction SilentlyContinue).Count } else { 0 }
+    $logSizeBefore = if (Test-Path $LogFile) { (Get-Item $LogFile).Length } else { 0 }
 
     if ($task.State -eq "Disabled") { Enable-ScheduledTask -TaskName $ServiceName | Out-Null }
     Start-ScheduledTask -TaskName $ServiceName
@@ -2496,8 +2496,7 @@ function Start-And-VerifyRunner {
     $state = "Stopped"
     for ($i = 0; $i -lt 15; $i++) {
         Start-Sleep -Milliseconds 200
-        $state = Get-RunnerState
-        if ($state -eq "Running") { break }
+        if (@(Get-SingBoxProcesses).Count -gt 0) { $state = "Running"; break }
     }
     if ($state -eq "Running") {
         # Catch a core that starts and then exits right away
@@ -2511,8 +2510,9 @@ function Start-And-VerifyRunner {
         $lastCode = if ($info) { "0x{0:X} ({0})" -f $info.LastTaskResult } else { "unknown" }
         Write-Host "[ERROR] Task '$ServiceName' failed to stay running (Current state: $state | LastTaskResult: $lastCode)." -ForegroundColor Red
 
-        $allLines = if (Test-Path $LogFile) { @(Get-Content $LogFile -ErrorAction SilentlyContinue) } else { @() }
-        if ($allLines.Count -gt $logLinesBefore) {
+        $allLines = if (Test-Path $LogFile) { @(Get-Content $LogFile -Tail 15 -ErrorAction SilentlyContinue) } else { @() }
+        $logGrew = (Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt $logSizeBefore)
+        if ($logGrew) {
             Write-Host "--- Recent Log Output ---" -ForegroundColor Yellow
             $allLines | Select-Object -Last 15 | ForEach-Object { Write-Host (Remove-SensitiveTokensFromText $_) }
         } elseif ($allLines.Count -gt 0) {
