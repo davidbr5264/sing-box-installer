@@ -61,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.7.0"
+$ScriptVersion       = "2.8.0"
 $ConfigSchemaVersion = 3
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -372,8 +372,7 @@ function Get-SingBoxProcesses {
     $matched = @($procs | Where-Object {
         (-not $_.Path) -or $_.Path.Equals($ExePath, [System.StringComparison]::OrdinalIgnoreCase)
     })
-    if ($matched.Count -gt 0) { return $matched }
-    return $procs
+    return $matched
 }
 
 function Get-RunnerState {
@@ -1724,8 +1723,8 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
 function Get-ScriptVersionFromFile([string]$FilePath) {
     if (-not (Test-Path $FilePath)) { return $null }
     try {
-        $head = (Get-Content -Path $FilePath -TotalCount 65 -ErrorAction SilentlyContinue) -join "`n"
-        if ($head -match '\$ScriptVersion\s*=\s*"([^"]+)"') { return $Matches[1] }
+        $hit = Select-String -Path $FilePath -Pattern '^\$ScriptVersion\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($hit) { return $hit.Matches[0].Groups[1].Value }
     } catch {}
     return "1.x"
 }
@@ -2279,6 +2278,37 @@ function Remove-LegacyNssmIfPresent {
     Remove-Item -Path $LegacyNssmExe -Force -ErrorAction SilentlyContinue
 }
 
+function Register-SingBoxResumeTask {
+    $exe  = $ExePath.Replace("'", "''")
+    $name = $ServiceName.Replace("'", "''")
+    $worker = @"
+`$p = @(Get-Process sing-box -ErrorAction SilentlyContinue | Where-Object { `$_.Path -eq '$exe' })
+if (-not `$p) { exit }   # not running (stopped by the user): leave it stopped
+if (((Get-Date) - `$p[0].StartTime).TotalSeconds -lt 60) { exit }   # ignore repeat wake events
+Stop-ScheduledTask -TaskName '$name'
+`$p | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+Start-ScheduledTask -TaskName '$name'
+"@
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
+
+    $cls = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
+    $trigger = New-CimInstance -CimClass $cls -ClientOnly
+    $trigger.Enabled = $true
+    $trigger.Delay = "PT5S"
+    $trigger.Subscription = @"
+<QueryList><Query Id="0" Path="System"><Select Path="System">
+*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]] or
+*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=107 or EventID=507)]]
+</Select></Query></QueryList>
+"@
+
+    $action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -EncodedCommand $enc"
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName "$ServiceName-resume" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+}
+
 function Register-SingBoxTask {
     Remove-LegacyNssmIfPresent
 
@@ -2305,6 +2335,13 @@ function Register-SingBoxTask {
         New-NetFirewallRule -DisplayName "sing-box Core" -Direction Inbound -Program $ExePath -Action Allow -Profile Private,Domain | Out-Null
     }
     Write-Ok "Scheduled Task '$ServiceName' registered."
+
+    try {
+        Register-SingBoxResumeTask
+        Write-Ok "Restart-on-wake task '$ServiceName-resume' registered."
+    } catch {
+        Write-Warn "Could not register the restart-on-wake task: $_"
+    }
 }
 
 function Rotate-LogIfNeeded {
@@ -2453,6 +2490,11 @@ function Start-And-VerifyRunner {
         Start-Sleep -Milliseconds 200
         $state = Get-RunnerState
         if ($state -eq "Running") { break }
+    }
+    if ($state -eq "Running") {
+        # Catch a core that starts and then exits right away
+        Start-Sleep -Seconds 2
+        $state = Get-RunnerState
     }
     if (Test-Path $LogFile) { Protect-SensitiveFile $LogFile }
 
@@ -2871,7 +2913,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             Stop-RunnerCleanly
             Remove-LegacyNssmIfPresent
 
-            foreach ($taskName in @($ServiceName, "$ServiceName-auto-update", "$ServiceName-auto-restart")) {
+            foreach ($taskName in @($ServiceName, "$ServiceName-auto-update", "$ServiceName-auto-restart", "$ServiceName-resume")) {
                 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
             }
             Remove-NetFirewallRule -DisplayName "sing-box Core" -ErrorAction SilentlyContinue
