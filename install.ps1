@@ -61,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.9.0"
+$ScriptVersion       = "2.10.0"
 $ConfigSchemaVersion = 3
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -110,42 +110,33 @@ if (-not $isAdmin) {
     if ($VlessUrl)                            { $fwd["VlessUrl"]         = $VlessUrl }
     if ($flatDomains.Count -gt 0)             { $fwd["BypassDomains"]    = $flatDomains }
     if ($flatApps.Count -gt 0)                { $fwd["BypassApps"]       = $flatApps }
-    if ($DirectDns -ne "local")               { $fwd["DirectDns"]        = $DirectDns }
-    if ($EnableIpv6)                          { $fwd["EnableIpv6"]       = $true }
-    if ($EnableMux)                           { $fwd["EnableMux"]        = $true }
+    if ($PSBoundParameters.ContainsKey("DirectDns"))  { $fwd["DirectDns"]  = $DirectDns }
+    if ($PSBoundParameters.ContainsKey("EnableIpv6")) { $fwd["EnableIpv6"] = [bool]$EnableIpv6 }
+    if ($PSBoundParameters.ContainsKey("EnableMux"))  { $fwd["EnableMux"]  = [bool]$EnableMux }
 if ($AllowInsecureTls)                    { $fwd["AllowInsecureTls"] = $true }
     if ($InstallDir -ne $DefaultInstallDir)   { $fwd["InstallDir"]       = $InstallDir }
     if ($ServiceName -ne $DefaultServiceName) { $fwd["ServiceName"]      = $ServiceName }
     if ($ScriptUrl -ne $DefaultScriptUrl)     { $fwd["ScriptUrl"]        = $ScriptUrl }
     if ($PromptConfigUpgrade)                  { $fwd["PromptConfigUpgrade"] = $true }
 
-    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
-        $fileArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
-        foreach ($k in $fwd.Keys) {
-            $v = $fwd[$k]
-            if ($v -is [bool])      { $fileArgs += "-$k" }
-            elseif ($v -is [array]) { $fileArgs += "-$k " + (($v | ForEach-Object { "`"$_`"" }) -join ",") }
-            else                    { $fileArgs += "-$k `"$v`"" }
-        }
-        Start-Process powershell.exe -Verb RunAs -ArgumentList ($fileArgs -join " ")
-    } else {
-        $esc = { param($s) "$s".Replace("'", "''") }
-        $escapedUrl = & $esc $ScriptUrl
-        $parts = @()
-        foreach ($k in $fwd.Keys) {
-            $v = $fwd[$k]
-            if ($v -is [bool])      { $parts += "-$k" }
-            elseif ($v -is [array]) { $parts += "-$k @(" + (($v | ForEach-Object { "'$(& $esc $_)'" }) -join ",") + ")" }
-            else                    { $parts += "-$k '$(& $esc $v)'" }
-        }
-        $cmd = if ($parts.Count -gt 0) {
-            "& ([scriptblock]::Create((irm '$escapedUrl').TrimStart([char]0xFEFF))) $($parts -join ' ')"
-        } else {
-            "(irm '$escapedUrl').TrimStart([char]0xFEFF) | iex"
-        }
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
-        Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    # One EncodedCommand path for both cases: no -File quoting pitfalls (trailing "\", arrays, -Switch:$false).
+    $esc = { param($s) "$s".Replace("'", "''") }
+    $parts = @()
+    foreach ($k in $fwd.Keys) {
+        $v = $fwd[$k]
+        if ($v -is [bool])      { $parts += if ($v) { "-$k" } else { "-${k}:`$false" } }
+        elseif ($v -is [array]) { $parts += "-$k @(" + (($v | ForEach-Object { "'$(& $esc $_)'" }) -join ",") + ")" }
+        else                    { $parts += "-$k '$(& $esc $v)'" }
     }
+    $cmd = if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+        "& '$(& $esc $PSCommandPath)' $($parts -join ' ')"
+    } elseif ($parts.Count -gt 0) {
+        "& ([scriptblock]::Create((irm '$(& $esc $ScriptUrl)').TrimStart([char]0xFEFF))) $($parts -join ' ')"
+    } else {
+        "(irm '$(& $esc $ScriptUrl)').TrimStart([char]0xFEFF) | iex"
+    }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
     return
 }
 
@@ -164,6 +155,31 @@ $BypassStoreFile  = Join-Path $InstallDir "bypass.json"
 $LocalScript      = Join-Path $InstallDir "install.ps1"
 $BackupScript     = Join-Path $InstallDir "install.ps1.bak"
 $ScriptMetaFile   = Join-Path $InstallDir "script-meta.json"
+$OptionsFile      = Join-Path $InstallDir "options.json"
+
+# Restore build options chosen earlier, so later runs without flags do not silently revert them.
+# Explicit parameters always win. Older installs without options.json are inferred from config.json.
+$saved = $null
+try {
+    if (Test-Path $OptionsFile) {
+        $saved = Get-Content -Path $OptionsFile -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+    } elseif (Test-Path $TargetConfig) {
+        $old = Get-Content -Path $TargetConfig -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $dnsIp = "$(($old.dns.servers | Where-Object { $_.tag -eq 'direct_dns' } | Select-Object -First 1).server)"
+        $saved = [pscustomobject]@{
+            directDns  = switch ($dnsIp) { "1.1.1.1" { "cloudflare" } "8.8.8.8" { "google" } "9.9.9.9" { "quad9" } default { "local" } }
+            enableIpv6 = [bool](@($old.inbounds | Where-Object { $_.type -eq "tun" } | ForEach-Object { $_.address }) -match ':')
+            enableMux  = [bool]($old.outbounds | Where-Object { $_.multiplex.enabled })
+        }
+    }
+} catch {
+    Write-Host "[WARN]  Could not read saved options: $_" -ForegroundColor Yellow
+}
+if ($saved) {
+    if (-not $PSBoundParameters.ContainsKey("DirectDns") -and ($saved.directDns -in @("cloudflare", "quad9", "google", "local"))) { $DirectDns = $saved.directDns }
+    if (-not $PSBoundParameters.ContainsKey("EnableIpv6")) { $EnableIpv6 = [switch][bool]$saved.enableIpv6 }
+    if (-not $PSBoundParameters.ContainsKey("EnableMux"))  { $EnableMux  = [switch][bool]$saved.enableMux }
+}
 
 function Write-Info([string]$msg) { Write-Host "[INFO]  $msg" -ForegroundColor Cyan }
 function Write-Ok([string]$msg)   { Write-Host "[OK]    $msg" -ForegroundColor Green }
@@ -237,6 +253,8 @@ function Invoke-SafeWebRequest {
     try {
         return Invoke-WebRequest @params
     } catch {
+        # The server answered (403, 404, 429...): retrying over another path will not change that.
+        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -ne 407) { throw }
         [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
         try { return Invoke-WebRequest @params }
         catch { return Invoke-CurlFallback -Uri $Uri -OutFile $OutFile -Headers $Headers -TimeoutSec $TimeoutSec }
@@ -357,7 +375,7 @@ function Test-ValidHttpsUri([string]$Candidate) {
 
 function Get-SavedConfigSourceUrl {
     if (-not (Test-Path $ConfigSourceFile)) { return $null }
-    $url = (Get-Content $ConfigSourceFile -Raw -ErrorAction SilentlyContinue).Trim()
+    $url = "$(Get-Content $ConfigSourceFile -Raw -ErrorAction SilentlyContinue)".Trim()
     if (Test-ValidHttpsUri $url) { return $url }
     return $null
 }
@@ -458,10 +476,14 @@ function Get-BypassConfig {
     if (Test-Path $BypassStoreFile) {
         try {
             $obj = Get-Content -Path $BypassStoreFile -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-            if ($obj.domains) { $domains = @($obj.domains | ForEach-Object { Normalize-BypassDomainEntry "$_" } | Where-Object { $_ } | Select-Object -Unique) }
-            if ($obj.apps)    { $apps    = @($obj.apps    | ForEach-Object { Normalize-BypassAppEntry "$_" }    | Where-Object { $_ } | Select-Object -Unique) }
+            $domains = @($obj.domains | ForEach-Object {
+                try { Normalize-BypassDomainEntry "$_" } catch { Write-Warn "Skipping entry in bypass.json: $_" }
+            } | Where-Object { $_ } | Select-Object -Unique)
+            $apps = @($obj.apps | ForEach-Object { Normalize-BypassAppEntry "$_" } | Where-Object { $_ } | Select-Object -Unique)
         } catch {
-            Write-Warn "Could not parse ${BypassStoreFile}: $_"
+            # Keep a copy: the next save would otherwise overwrite the unreadable file.
+            Copy-Item -Path $BypassStoreFile -Destination "$BypassStoreFile.corrupt" -Force -ErrorAction SilentlyContinue
+            Write-Warn "Could not parse ${BypassStoreFile} (copy kept as bypass.json.corrupt): $_"
         }
     }
     return [pscustomobject]@{ Domains = $domains; Apps = $apps }
@@ -486,7 +508,7 @@ function Save-BypassConfig([string[]]$Domains = @(), [string[]]$Apps = @()) {
     $cleanDomains = & $dedupe $Domains ${function:Normalize-BypassDomainEntry}
     $cleanApps    = & $dedupe $Apps    ${function:Normalize-BypassAppEntry}
 
-    $payload = [ordered]@{ domains = $cleanDomains; apps = $cleanApps } | ConvertTo-Json -Depth 4
+    $payload = [ordered]@{ domains = @($cleanDomains); apps = @($cleanApps) } | ConvertTo-Json -Depth 4
     [System.IO.File]::WriteAllText($BypassStoreFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
     Protect-SensitiveFile $BypassStoreFile
 
@@ -942,7 +964,7 @@ function Apply-BypassRulesToConfigFile {
             $cacheDbPath = Join-Path $InstallDir "cache.db"
             if (Test-Path $cacheDbPath) { Remove-Item -Path $cacheDbPath -Force -ErrorAction SilentlyContinue }
             Clear-WindowsDnsCacheQuietly
-            Start-And-VerifyRunner
+            Start-RunnerOrRestoreConfig
         } else {
             Clear-WindowsDnsCacheQuietly
         }
@@ -990,13 +1012,6 @@ function Invoke-ConfigSyntaxUpgrade {
     if ($cfg.dns) {
         $dnsProps = @($cfg.dns.PSObject.Properties.Name)
         if ($dnsProps -contains "independent_cache") { $cfg.dns.PSObject.Properties.Remove("independent_cache") }
-        foreach ($boolProp in @("optimistic", "reverse_mapping")) {
-            if (-not ($dnsProps -contains $boolProp)) {
-                $cfg.dns | Add-Member -MemberType NoteProperty -Name $boolProp -Value $true
-            } else {
-                $cfg.dns.$boolProp = $true
-            }
-        }
         if ($cfg.dns.servers) {
             foreach ($srv in @($cfg.dns.servers)) {
                 $sProps = @($srv.PSObject.Properties.Name)
@@ -1064,7 +1079,7 @@ function Invoke-ConfigSyntaxUpgrade {
     Clear-WindowsDnsCacheQuietly
     Write-Ok "Upgraded $TargetConfig to latest syntax (Schema v$ConfigSchemaVersion). Previous config backed up to $BackupConfig."
 
-    if ($wasRunning) { Start-And-VerifyRunner }
+    if ($wasRunning) { Start-RunnerOrRestoreConfig }
 }
 
 function Sync-BypassChange($MutationResult, [string]$FallbackMsg = "Saved bypass rules to $BypassStoreFile.") {
@@ -1422,6 +1437,7 @@ function Convert-VlessUriToOutbound {
             $alpnList = @($q["alpn"] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
             if ($alpnList.Count -gt 0) { $tls["alpn"] = $alpnList }
         }
+        if ($security -eq "reality" -and $fp -eq "none") { $fp = "chrome" }   # sing-box requires uTLS for Reality
         if ($fp -and $fp -ne "none") {
             $tls["utls"] = [ordered]@{ enabled = $true; fingerprint = $fp }
         }
@@ -1472,7 +1488,8 @@ function Extract-VlessLinksFromText([string]$RawText) {
         $decoded = Decode-UrlSafeBase64 $trimmed
         if ($decoded -match '(?i)vless://') { $trimmed = $decoded }
     }
-    return @([regex]::Matches($trimmed, '(?i)vless://[^\s"'',;<>]+') | ForEach-Object { $_.Value.Trim() })
+    # Commas and semicolons are legal inside a link (alpn=h2,http/1.1); they only separate links when another link follows.
+    return @([regex]::Matches($trimmed, '(?i)vless://(?:(?![,;]+vless://)[^\s"<>])+') | ForEach-Object { $_.Value.TrimEnd(',', ';', "'") })
 }
 
 function New-DoHServer([string]$Tag, [string]$ServerIp, [string]$Sni, [string]$Detour = "") {
@@ -1519,11 +1536,24 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     if (-not $VlessLinks -or $VlessLinks.Count -eq 0) { throw "No valid vless:// links found to generate config.json." }
 
     $nodeOutbounds = @(); $nodeTags = @(); $proxyDomains = @(); $proxyIpCidrs = @(); $usedTags = @{}
+    # Parse everything first: one unsupported node must not reject a whole subscription.
+    $valid = @()
     for ($i = 0; $i -lt $VlessLinks.Count; $i++) {
-        $baseTag = if ($VlessLinks.Count -eq 1) { "proxy" } else { "vless-$($i + 1)" }
-        $parsed  = Convert-VlessUriToOutbound -UriString $VlessLinks[$i] -Tag $baseTag
+        try {
+            $null = Convert-VlessUriToOutbound -UriString $VlessLinks[$i] -Tag "probe" 3>$null 6>$null
+            $valid += $VlessLinks[$i]
+        } catch {
+            if ($VlessLinks.Count -eq 1) { throw }
+            Write-Warn "Skipping node $($i + 1): $_"
+        }
+    }
+    if ($valid.Count -eq 0) { throw "None of the $($VlessLinks.Count) vless:// links could be used." }
 
-        if ($VlessLinks.Count -gt 1 -and -not [string]::IsNullOrWhiteSpace($parsed.Remark)) {
+    for ($i = 0; $i -lt $valid.Count; $i++) {
+        $baseTag = if ($valid.Count -eq 1) { "proxy" } else { "vless-$($i + 1)" }
+        $parsed  = Convert-VlessUriToOutbound -UriString $valid[$i] -Tag $baseTag
+
+        if ($valid.Count -gt 1 -and -not [string]::IsNullOrWhiteSpace($parsed.Remark)) {
             $cleanRemark = ($parsed.Remark -replace '[^\w\-\.\(\)\[\] ]', '').Trim()
             if ($cleanRemark.Length -gt 36) { $cleanRemark = $cleanRemark.Substring(0, 36).Trim() }
             if ($cleanRemark -and ($cleanRemark -notin @("proxy", "auto", "direct", "block"))) {
@@ -1536,6 +1566,8 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
         }
 
         $finalTag = $parsed.Outbound["tag"]
+        for ($n = 2; $usedTags.ContainsKey($finalTag.ToLowerInvariant()); $n++) { $finalTag = "$($parsed.Outbound['tag']) ($n)" }
+        $parsed.Outbound["tag"] = $finalTag
         $usedTags[$finalTag.ToLowerInvariant()] = $true
         $nodeOutbounds += $parsed.Outbound
         $nodeTags      += $finalTag
@@ -2256,8 +2288,17 @@ function Stage-And-InstallConfig([string]$SourceInput) {
 
     Test-SingBoxConfigFile $stagedConfig
 
+    $optionsJson = [ordered]@{ directDns = $DirectDns; enableIpv6 = [bool]$EnableIpv6; enableMux = [bool]$EnableMux } | ConvertTo-Json
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    [System.IO.File]::WriteAllText($OptionsFile, $optionsJson, $utf8NoBom)
+
     if (Test-Path $TargetConfig) {
-        Write-Info "Backed up previous config to $BackupConfig"
+        if ((Get-FileHash $stagedConfig).Hash -eq (Get-FileHash $TargetConfig).Hash) {
+            if ($isRemote) { Set-SavedConfigSourceUrl $trimmedInput }
+            Write-Ok "config.json is unchanged."
+            return $false
+        }
+        Write-Info "Backing up previous config to $BackupConfig"
     }
     Invoke-AtomicFileReplace -StagedPath $stagedConfig -DestinationPath $TargetConfig -BackupPath $BackupConfig -RestrictAcl
     Clear-WindowsDnsCacheQuietly
@@ -2266,6 +2307,7 @@ function Stage-And-InstallConfig([string]$SourceInput) {
     elseif ($trimmedInput -ne $TargetConfig) { Set-SavedConfigSourceUrl "" }
 
     Write-Ok "Installed validated config.json to $TargetConfig (ACLs restricted to SYSTEM/Admins)."
+    return $true
 }
 
 function Remove-LegacyNssmIfPresent {
@@ -2392,16 +2434,13 @@ function Clear-OrphanedTunAdapters {
     }
     if (-not $lingering) { return }
 
-    $ghostDevices = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {
-        $dev = $_
-        ($dev.InstanceId -like "*WINTUN*") -or
-        ($dev.FriendlyName -like "*Wintun*") -or
-        ($tunNames | Where-Object { $dev.FriendlyName -like "*$_*" })
-    })
+    # Match by adapter name only: other VPNs (WireGuard, Tailscale...) also use Wintun devices.
+    $ghostIds = @($tunNames | ForEach-Object { Get-NetAdapter -IncludeHidden -Name "*$_*" -ErrorAction SilentlyContinue } |
+        ForEach-Object { $_.PnPDeviceID } | Where-Object { $_ } | Select-Object -Unique)
 
-    foreach ($dev in $ghostDevices) {
-        Write-Info "Removing orphaned TUN device '$($dev.FriendlyName)' ($($dev.InstanceId))..."
-        & pnputil.exe /remove-device "$($dev.InstanceId)" 2>$null | Out-Null
+    foreach ($id in $ghostIds) {
+        Write-Info "Removing orphaned TUN device ($id)..."
+        & pnputil.exe /remove-device "$id" 2>$null | Out-Null
     }
 
     $netRegRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}"
@@ -2440,7 +2479,7 @@ function Stop-RunnerCleanly {
             Start-Sleep -Milliseconds 50
         }
         Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -and ($_.CommandLine -like "*sing-box.exe*") } |
+            Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf($ExePath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 50
     }
@@ -2530,6 +2569,20 @@ function Start-And-VerifyRunner {
     Write-Ok "Background task '$ServiceName' is verified Running (Priority: AboveNormal). Open a new terminal and type 'sing-box' anytime to manage."
 }
 
+# Use right after config.json was replaced: if the new one will not start, go back to the previous one.
+function Start-RunnerOrRestoreConfig {
+    try { Start-And-VerifyRunner }
+    catch {
+        if (-not (Test-Path $BackupConfig)) { throw }
+        Write-Warn "New config.json failed to start; restoring the previous one..."
+        Stop-RunnerCleanly
+        Copy-Item -Path $BackupConfig -Destination $TargetConfig -Force
+        Protect-SensitiveFile $TargetConfig
+        Start-And-VerifyRunner
+        throw "The new configuration failed to start. The previous config.json was restored and is running."
+    }
+}
+
 function Test-ProxyConnectivity {
     $state = Get-RunnerState
     if ($state -ne "Running") { Write-Warn "Task '$ServiceName' is currently '$state' (checking outbound connectivity anyway)..." }
@@ -2594,9 +2647,13 @@ function Invoke-ConfigRefresh {
     $savedUrl = Get-SavedConfigSourceUrl
     if (-not $savedUrl) { throw "No remote HTTPS config or subscription URL saved. Install or import from an HTTPS URL first." }
     Write-Info "Refreshing config.json from saved HTTPS URL..."
-    Stage-And-InstallConfig $savedUrl
+    $changed = Stage-And-InstallConfig $savedUrl
+    if (-not $changed -and (Get-RunnerState) -eq "Running") {
+        Write-Info "Keeping the active connection untouched."
+        return
+    }
     Stop-RunnerCleanly
-    Start-And-VerifyRunner
+    if ($changed) { Start-RunnerOrRestoreConfig } else { Start-And-VerifyRunner }
 }
 
 function Invoke-VlessImportInteractive {
@@ -2618,10 +2675,10 @@ function Invoke-VlessImportInteractive {
         Write-Info "sing-box core is not installed yet; installing core and registering task..."
         $null = Invoke-Action -SelectedAction "install" -SelectedConfig $joinedInput -SelectedChannel "stable"
     } else {
-        Stage-And-InstallConfig $joinedInput
+        $changed = Stage-And-InstallConfig $joinedInput
         if (Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue) { Stop-RunnerCleanly }
         else { Register-SingBoxTask; $null = Sync-LocalScriptToInstallDir }
-        Start-And-VerifyRunner
+        if ($changed) { Start-RunnerOrRestoreConfig } else { Start-And-VerifyRunner }
     }
 }
 
@@ -2719,9 +2776,9 @@ function Show-LogView([string]$Mode = "") {
         "live"   { Write-Info "Streaming $LogFile (Press Ctrl+C to exit)..."; Get-Content $LogFile -Tail 30 -Wait }
         "errors" {
             Write-Info "Showing recent ERROR / FATAL entries from $LogFile..."
-            $matches = Select-String -Path $LogFile -Pattern "\b(ERROR|FATAL)\b" | Select-Object -Last 30
-            if (-not $matches) { Write-Ok "No ERROR or FATAL entries found in $LogFile." }
-            else { foreach ($m in $matches) { Write-Host $m.Line -ForegroundColor Red } }
+            $hits = Select-String -Path $LogFile -Pattern "\b(ERROR|FATAL)\b" | Select-Object -Last 30
+            if (-not $hits) { Write-Ok "No ERROR or FATAL entries found in $LogFile." }
+            else { foreach ($m in $hits) { Write-Host $m.Line -ForegroundColor Red } }
         }
         default  { Get-Content $LogFile -Tail 30 }
     }
@@ -2752,7 +2809,7 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 $null = Add-BypassEntries -DomainsToAdd $BypassDomains -AppsToAdd $BypassApps
             }
             Install-SingBoxBinary -Channel $SelectedChannel | Out-Null
-            if ($SelectedConfig) { Stage-And-InstallConfig $SelectedConfig }
+            if ($SelectedConfig) { $null = Stage-And-InstallConfig $SelectedConfig }
             Register-SingBoxTask
             $null = Sync-LocalScriptToInstallDir
 
@@ -2790,13 +2847,13 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                 Invoke-Action -SelectedAction "install" -SelectedConfig $importSource -SelectedChannel $SelectedChannel | Out-Null
                 return
             }
-            Stage-And-InstallConfig $importSource
+            $changed = Stage-And-InstallConfig $importSource
             if (-not (Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue)) {
                 Register-SingBoxTask; $null = Sync-LocalScriptToInstallDir
             } else {
                 Stop-RunnerCleanly
             }
-            Start-And-VerifyRunner
+            if ($changed) { Start-RunnerOrRestoreConfig } else { Start-And-VerifyRunner }
         }
 
         "add-bypass" {
@@ -2843,13 +2900,10 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             try { $scriptRefreshed = Update-ManagerScript } catch { Write-Warn "Manager script update check failed: $_" }
 
             if ($coreJob) {
-                try {
-                    $prefetchedRel = Receive-Job -Job $coreJob -Wait -AutoRemoveJob -ErrorAction Stop
-                    $null = Install-SingBoxBinary -SkipIfLatest -Channel "stable" -PrefetchedRelease $prefetchedRel
-                } catch {
-                    Remove-Job -Job $coreJob -Force -ErrorAction SilentlyContinue
-                    $null = Install-SingBoxBinary -SkipIfLatest -Channel "stable"
-                }
+                $prefetchedRel = $null
+                try { $prefetchedRel = Receive-Job -Job $coreJob -Wait -ErrorAction Stop } catch {}
+                Remove-Job -Job $coreJob -Force -ErrorAction SilentlyContinue
+                $null = Install-SingBoxBinary -SkipIfLatest -Channel "stable" -PrefetchedRelease $prefetchedRel
             } else {
                 Write-Warn "sing-box core is not installed in $InstallDir yet; skipped core update."
             }
