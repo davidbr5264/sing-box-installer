@@ -61,7 +61,7 @@ param(
     [switch]$PromptConfigUpgrade
 )
 
-$ScriptVersion       = "2.10.0"
+$ScriptVersion       = "2.11.0"
 $ConfigSchemaVersion = 3
 $DefaultInstallDir  = "$env:ProgramFiles\sing-box"
 $DefaultServiceName = "sing-box"
@@ -113,7 +113,7 @@ if (-not $isAdmin) {
     if ($PSBoundParameters.ContainsKey("DirectDns"))  { $fwd["DirectDns"]  = $DirectDns }
     if ($PSBoundParameters.ContainsKey("EnableIpv6")) { $fwd["EnableIpv6"] = [bool]$EnableIpv6 }
     if ($PSBoundParameters.ContainsKey("EnableMux"))  { $fwd["EnableMux"]  = [bool]$EnableMux }
-if ($AllowInsecureTls)                    { $fwd["AllowInsecureTls"] = $true }
+    if ($AllowInsecureTls)                    { $fwd["AllowInsecureTls"] = $true }
     if ($InstallDir -ne $DefaultInstallDir)   { $fwd["InstallDir"]       = $InstallDir }
     if ($ServiceName -ne $DefaultServiceName) { $fwd["ServiceName"]      = $ServiceName }
     if ($ScriptUrl -ne $DefaultScriptUrl)     { $fwd["ScriptUrl"]        = $ScriptUrl }
@@ -188,7 +188,7 @@ function Write-Warn([string]$msg) { Write-Host "[WARN]  $msg" -ForegroundColor Y
 function Remove-SensitiveTokensFromText([string]$Text) {
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
     $s = [regex]::Replace($Text, '(?i)(vless://)([^@\s]+)@', '$1[REDACTED]@')
-    return [regex]::Replace($s, '(?i)([?&](?:pbk|sid|password|secret)=)([^&\s#]+)', '$1[REDACTED]')
+    return [regex]::Replace($s, '(?i)([?&](?:pbk|sid|password|secret|token|key|uuid)=)([^&\s#]+)', '$1[REDACTED]')
 }
 
 function Invoke-CurlFallback {
@@ -282,11 +282,17 @@ function Get-CpuArch {
     }
 }
 
-function Protect-SensitiveFile([string]$TargetPath) {
+# -AllowUsersRead: for the manager script and binaries, which hold no secrets but must stay readable
+# from a non-elevated terminal so the 'sing-box' command can start and self-elevate.
+function Protect-SensitiveFile([string]$TargetPath, [switch]$AllowUsersRead) {
     if (-not (Test-Path $TargetPath)) { return }
     try {
         $perm = if ((Get-Item -Path $TargetPath -Force).PSIsContainer) { "(OI)(CI)(F)" } else { "(F)" }
-        & icacls.exe $TargetPath /inheritance:r /grant:r "*S-1-5-18:$perm" "*S-1-5-32-544:$perm" 2>$null | Out-Null
+        $grants = @("*S-1-5-18:$perm", "*S-1-5-32-544:$perm")
+        if ($AllowUsersRead) { $grants += "*S-1-5-32-545:(RX)" }
+        $ErrorActionPreference = "Continue"   # native stderr must not become a terminating error (PS 5.1)
+        & icacls.exe $TargetPath /inheritance:r /grant:r @grants 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Warn "Could not tighten ACLs on ${TargetPath} (icacls exit code $LASTEXITCODE)." }
     } catch {
         Write-Warn "Could not tighten ACLs on ${TargetPath}: $_"
     }
@@ -297,8 +303,10 @@ function Invoke-AtomicFileReplace {
         [Parameter(Mandatory = $true)][string]$StagedPath,
         [Parameter(Mandatory = $true)][string]$DestinationPath,
         [string]$BackupPath = "",
-        [switch]$RestrictAcl
+        [switch]$RestrictAcl,
+        [switch]$AllowUsersRead
     )
+    $DestinationPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestinationPath)
     $destDir = Split-Path -Parent $DestinationPath
     if ($destDir) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
     $localTmp = "$DestinationPath.tmp"
@@ -309,13 +317,17 @@ function Invoke-AtomicFileReplace {
         if ($RestrictAcl) { Protect-SensitiveFile $BackupPath }
     }
     try {
-        Move-Item -Path $localTmp -Destination $DestinationPath -Force
-        if ($RestrictAcl) { Protect-SensitiveFile $DestinationPath }
+        # Tighten the temp copy first so secrets are never exposed under inherited ACLs.
+        if ($RestrictAcl) { Protect-SensitiveFile $localTmp -AllowUsersRead:$AllowUsersRead }
+        # File.Replace swaps in one step; Move-Item -Force deletes the destination first.
+        if (Test-Path -LiteralPath $DestinationPath) { [System.IO.File]::Replace($localTmp, $DestinationPath, [NullString]::Value) }
+        else { [System.IO.File]::Move($localTmp, $DestinationPath) }
+        if ($RestrictAcl) { Protect-SensitiveFile $DestinationPath -AllowUsersRead:$AllowUsersRead }
     } catch {
         Remove-Item -Path $localTmp -Force -ErrorAction SilentlyContinue
         if ($BackupPath -and (Test-Path $BackupPath) -and (-not (Test-Path $DestinationPath))) {
             Copy-Item -Path $BackupPath -Destination $DestinationPath -Force
-            if ($RestrictAcl) { Protect-SensitiveFile $DestinationPath }
+            if ($RestrictAcl) { Protect-SensitiveFile $DestinationPath -AllowUsersRead:$AllowUsersRead }
         }
         throw
     } finally {
@@ -1082,6 +1094,19 @@ function Invoke-ConfigSyntaxUpgrade {
     if ($wasRunning) { Start-RunnerOrRestoreConfig }
 }
 
+function Invoke-PendingConfigUpgradePrompt {
+    if (-not $PromptConfigUpgrade -or -not (Test-Path $TargetConfig)) { return }
+    $script:PromptConfigUpgrade = $false
+    Write-Host ""
+    Write-Warn "The updated manager script includes new config.json syntax rules (Schema v$ConfigSchemaVersion)."
+    $ans = Read-Host "Upgrade existing config.json syntax now while preserving outbounds? [Y/n]"
+    if ([string]::IsNullOrWhiteSpace($ans) -or ($ans.Trim().ToLower() -in @("y", "yes"))) {
+        Invoke-ConfigSyntaxUpgrade
+    } else {
+        Write-Info "Skipped config.json upgrade. Run menu [9] or '-Action upgrade-config' anytime."
+    }
+}
+
 function Sync-BypassChange($MutationResult, [string]$FallbackMsg = "Saved bypass rules to $BypassStoreFile.") {
     if (Test-Path $TargetConfig) {
         Apply-BypassRulesToConfigFile -ConfigFilePath $TargetConfig -PreviousBypass $MutationResult.Previous -InPlaceLiveReload
@@ -1299,11 +1324,14 @@ function Decode-UrlSafeBase64([string]$InputStr) {
 }
 
 function Resolve-EchConfigFromDns([string]$Domain) {
+    # Cached: subscription nodes commonly share one SNI.
+    if ($null -eq $script:EchCache) { $script:EchCache = @{} }
+    if ($script:EchCache.ContainsKey($Domain)) { return $script:EchCache[$Domain] }
     try {
         $resp = Invoke-SafeRestMethod -Uri "https://dns.google/resolve?name=$(Normalize-DomainOrHost $Domain)&type=HTTPS" -TimeoutSec 8
         if ($resp -and $resp.Answer) {
             foreach ($ans in $resp.Answer) {
-                if ($ans.type -eq 65 -and $ans.data -match 'ech=([A-Za-z0-9+/=]+)') { return $Matches[1] }
+                if ($ans.type -eq 65 -and $ans.data -match 'ech=([A-Za-z0-9+/=]+)') { $script:EchCache[$Domain] = $Matches[1]; return $Matches[1] }
             }
         }
     } catch {}
@@ -1536,12 +1564,11 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     if (-not $VlessLinks -or $VlessLinks.Count -eq 0) { throw "No valid vless:// links found to generate config.json." }
 
     $nodeOutbounds = @(); $nodeTags = @(); $proxyDomains = @(); $proxyIpCidrs = @(); $usedTags = @{}
-    # Parse everything first: one unsupported node must not reject a whole subscription.
-    $valid = @()
+    # Parse each link once: one unsupported node must not reject a whole subscription.
+    $valid = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $VlessLinks.Count; $i++) {
         try {
-            $null = Convert-VlessUriToOutbound -UriString $VlessLinks[$i] -Tag "probe" 3>$null 6>$null
-            $valid += $VlessLinks[$i]
+            $valid.Add((Convert-VlessUriToOutbound -UriString $VlessLinks[$i] -Tag "vless-$($i + 1)"))
         } catch {
             if ($VlessLinks.Count -eq 1) { throw }
             Write-Warn "Skipping node $($i + 1): $_"
@@ -1550,8 +1577,9 @@ function Build-SingBoxConfigFromVless([string[]]$VlessLinks) {
     if ($valid.Count -eq 0) { throw "None of the $($VlessLinks.Count) vless:// links could be used." }
 
     for ($i = 0; $i -lt $valid.Count; $i++) {
-        $baseTag = if ($valid.Count -eq 1) { "proxy" } else { "vless-$($i + 1)" }
-        $parsed  = Convert-VlessUriToOutbound -UriString $valid[$i] -Tag $baseTag
+        $parsed = $valid[$i]
+        $parsed.Outbound["tag"] = if ($valid.Count -eq 1) { "proxy" } else { "vless-$($i + 1)" }
+        if ($parsed.Remark -match '^vless-\d+$') { $parsed.Remark = "" }   # placeholder, not a real remark
 
         if ($valid.Count -gt 1 -and -not [string]::IsNullOrWhiteSpace($parsed.Remark)) {
             $cleanRemark = ($parsed.Remark -replace '[^\w\-\.\(\)\[\] ]', '').Trim()
@@ -1818,6 +1846,9 @@ if "%~1"=="" (
     "%~dp0..\sing-box.exe" %*
 )
 "@
+    # Repair installs made by earlier versions, which locked these to Administrators only.
+    foreach ($p in @($LocalScript, $ExePath, $CronetDll)) { Protect-SensitiveFile $p -AllowUsersRead }
+
     $shimPath = Join-Path $binDir "sing-box.cmd"
     $existingShim = if (Test-Path $shimPath) { (Get-Content -Path $shimPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
     if ($existingShim -ne $shimContent.Trim()) {
@@ -1871,7 +1902,7 @@ function Install-StagedManagerScript {
         return $false
     }
 
-    Invoke-AtomicFileReplace -StagedPath $StagedPath -DestinationPath $LocalScript -BackupPath $BackupScript -RestrictAcl
+    Invoke-AtomicFileReplace -StagedPath $StagedPath -DestinationPath $LocalScript -BackupPath $BackupScript -RestrictAcl -AllowUsersRead
     Save-ScriptMetadata -Version $newVer -Sha256 $newHash -CommitSha $CommitSha -Source $SourceLabel
     Ensure-CliWrapperAndPath
 
@@ -1954,22 +1985,24 @@ function Update-ManagerScript {
     }
 }
 
-function Restart-ManagerScript {
-    param([switch]$TriggerConfigUpgradePrompt)
-    if (-not (Test-Path $LocalScript)) { return }
-    Write-Info "Reloading updated manager script ($LocalScript)..."
-    Start-Sleep -Milliseconds 600
-
+function Get-ReloadArguments {
     $reloadArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$LocalScript`"")
     if ($DirectDns -ne "local")                      { $reloadArgs += @("-DirectDns", "`"$DirectDns`"") }
     if ($EnableIpv6)                            { $reloadArgs += "-EnableIpv6" }
     if ($EnableMux)                             { $reloadArgs += "-EnableMux" }
-if ($AllowInsecureTls)                      { $reloadArgs += "-AllowInsecureTls" }
+    if ($AllowInsecureTls)                      { $reloadArgs += "-AllowInsecureTls" }
     if ($InstallDir -ne $DefaultInstallDir)     { $reloadArgs += @("-InstallDir", "`"$InstallDir`"") }
     if ($ServiceName -ne $DefaultServiceName)   { $reloadArgs += @("-ServiceName", "`"$ServiceName`"") }
     if ($ScriptUrl -ne $DefaultScriptUrl)       { $reloadArgs += @("-ScriptUrl", "`"$ScriptUrl`"") }
-    if ($TriggerConfigUpgradePrompt)             { $reloadArgs += "-PromptConfigUpgrade" }
+    return $reloadArgs
+}
 
+function Restart-ManagerScript {
+    param([switch]$TriggerConfigUpgradePrompt)
+    if (-not (Test-Path $LocalScript)) { return }
+    Write-Info "Reloading updated manager script ($LocalScript)..."
+    $reloadArgs = @(Get-ReloadArguments)
+    if ($TriggerConfigUpgradePrompt) { $reloadArgs += "-PromptConfigUpgrade" }
     & powershell.exe @reloadArgs
 }
 
@@ -2164,7 +2197,7 @@ function Install-SingBoxBinary {
             $hasBackup = $true
         }
         Copy-Item -Path $extractedExe.FullName -Destination $ExePath -Force
-        Protect-SensitiveFile $ExePath
+        Protect-SensitiveFile $ExePath -AllowUsersRead
 
         if ($extractedDll) {
             # Renaming is allowed while the DLL is loaded by the running core; overwriting it in place is not.
@@ -2174,7 +2207,7 @@ function Install-SingBoxBinary {
                 $hasDllBackup = $true
             }
             Copy-Item -Path $extractedDll.FullName -Destination $CronetDll -Force
-            Protect-SensitiveFile $CronetDll
+            Protect-SensitiveFile $CronetDll -AllowUsersRead
         }
 
         if ($wasRunning) {
@@ -2311,6 +2344,7 @@ function Stage-And-InstallConfig([string]$SourceInput) {
 }
 
 function Remove-LegacyNssmIfPresent {
+    $ErrorActionPreference = "Continue"   # nssm writes to stderr, which aborts under "Stop" in PS 5.1
     if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
         Write-Info "Migrating away from legacy Windows Service '$ServiceName'..."
         if (Test-Path $LegacyNssmExe) {
@@ -2499,6 +2533,9 @@ function Invoke-RuntimeStartupProbe {
         $psi.CreateNoWindow         = $true
 
         $proc = [System.Diagnostics.Process]::Start($psi)
+        # Drain both pipes while waiting; a full pipe buffer would block sing-box and look "alive".
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
         $exited = $proc.WaitForExit(3000)
         if (-not $exited) {
             try { $proc.Kill() } catch {}
@@ -2507,8 +2544,8 @@ function Invoke-RuntimeStartupProbe {
             Write-Warn "Foreground probe stayed alive for 3s. Re-register the task via [1] Install / Reconfigure Background Task."
             return
         }
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
+        $stdout = $outTask.Result
+        $stderr = $errTask.Result
         Write-Host "  Exit Code : $($proc.ExitCode)" -ForegroundColor Yellow
         $combined = @($stdout, $stderr) -join "`n"
         if (-not [string]::IsNullOrWhiteSpace($combined)) {
@@ -2808,22 +2845,16 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
             if (($BypassDomains -and $BypassDomains.Count -gt 0) -or ($BypassApps -and $BypassApps.Count -gt 0)) {
                 $null = Add-BypassEntries -DomainsToAdd $BypassDomains -AppsToAdd $BypassApps
             }
-            Install-SingBoxBinary -Channel $SelectedChannel | Out-Null
+            # Skip the download when already current; this also keeps the older .bak usable for rollback.
+            try { Install-SingBoxBinary -SkipIfLatest -Channel $SelectedChannel | Out-Null }
+            catch {
+                if (-not (Get-InstalledSingBoxVersion)) { throw }
+                Write-Warn "Core update check failed; continuing with the installed core: $_"
+            }
             if ($SelectedConfig) { $null = Stage-And-InstallConfig $SelectedConfig }
             Register-SingBoxTask
             $null = Sync-LocalScriptToInstallDir
-
-        if ($PromptConfigUpgrade -and (Test-Path $TargetConfig)) {
-            $script:PromptConfigUpgrade = $false
-            Write-Host ""
-            Write-Warn "The updated manager script includes new config.json syntax rules (Schema v$ConfigSchemaVersion)."
-            $ans = Read-Host "Upgrade existing config.json syntax now while preserving outbounds? [Y/n]"
-            if ([string]::IsNullOrWhiteSpace($ans) -or ($ans.Trim().ToLower() -in @("y", "yes"))) {
-                Invoke-ConfigSyntaxUpgrade
-            } else {
-                Write-Info "Skipped config.json upgrade. Run menu [9] or '-Action upgrade-config' anytime."
-            }
-        }
+            Invoke-PendingConfigUpgradePrompt
 
             if (Test-Path $TargetConfig) {
                 Protect-SensitiveFile $TargetConfig
@@ -2888,22 +2919,11 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
 
         "update" {
             $scriptRefreshed = $false
-            $coreJob = $null
-            if (Test-Path $ExePath) {
-                $coreJob = Start-Job -ScriptBlock {
-                    param($Url)
-                    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                    Invoke-RestMethod -Uri $Url -Headers @{ "User-Agent" = "sing-box-manager" } -TimeoutSec 15
-                } -ArgumentList "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-            }
 
             try { $scriptRefreshed = Update-ManagerScript } catch { Write-Warn "Manager script update check failed: $_" }
 
-            if ($coreJob) {
-                $prefetchedRel = $null
-                try { $prefetchedRel = Receive-Job -Job $coreJob -Wait -ErrorAction Stop } catch {}
-                Remove-Job -Job $coreJob -Force -ErrorAction SilentlyContinue
-                $null = Install-SingBoxBinary -SkipIfLatest -Channel "stable" -PrefetchedRelease $prefetchedRel
+            if (Test-Path $ExePath) {
+                $null = Install-SingBoxBinary -SkipIfLatest -Channel "stable"
             } else {
                 Write-Warn "sing-box core is not installed in $InstallDir yet; skipped core update."
             }
@@ -2933,6 +2953,9 @@ function Invoke-Action([string]$SelectedAction, [string]$SelectedConfig, [string
                     Copy-Item -Path $BackupConfig -Destination $TargetConfig -Force
                     Protect-SensitiveFile $TargetConfig
                     Write-Ok "Restored previous config.json from backup."
+                    if ((Get-RunnerState) -ne "Running" -and (Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue)) {
+                        Start-And-VerifyRunner
+                    }
                 }
             }
         }
@@ -2998,10 +3021,15 @@ try {
         $chan = "stable"
         $null = Invoke-Action -SelectedAction $Action -SelectedConfig $(if ($VlessUrl) { $VlessUrl } else { $ConfigPath }) -SelectedChannel $chan
         if (($Action -in @("update", "update-script")) -and $script:PendingConfigSchemaUpgrade -and (Test-Path $TargetConfig)) {
-            Invoke-ConfigSyntaxUpgrade -SkipPrompt
+            # This process still holds the old code, so upgrade with the newly installed script.
+            $upgradeArgs = @(Get-ReloadArguments) + @("-Action", "upgrade-config")
+            & powershell.exe @upgradeArgs
+            if ($LASTEXITCODE -ne 0) { throw "Config upgrade with the updated script failed." }
         }
     } else {
         $null = Sync-LocalScriptToInstallDir
+        try { Invoke-PendingConfigUpgradePrompt }
+        catch { Write-Warn "Config upgrade failed: $(Remove-SensitiveTokensFromText "$_")" }
 
         while ($true) {
             try {
@@ -3058,7 +3086,7 @@ try {
                         }
                         if ($reloaded) { Restart-ManagerScript -TriggerConfigUpgradePrompt:$script:PendingConfigSchemaUpgrade; return }
                     }
-"5" { $null = Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
+                    "5" { $null = Invoke-Action -SelectedAction "restart" -SelectedConfig "" }
                     "6" {
                         $state = Get-RunnerState
                         if ($state -eq "Not Installed") { Write-Warn "Task is not installed." }
@@ -3088,7 +3116,10 @@ try {
 catch {
     Write-Host "[FATAL ERROR] $(Remove-SensitiveTokensFromText "$_")" -ForegroundColor Red
     if (-not $Action) { Read-Host "Press Enter to close" }
+    # Only when run from a file: 'exit' under irm | iex would close the person's shell.
+    elseif ($PSCommandPath) { $exitCode = 1 }
 }
 finally {
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
+if ($exitCode) { exit $exitCode }
